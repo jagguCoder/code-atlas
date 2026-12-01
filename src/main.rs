@@ -1,0 +1,688 @@
+use clap::Parser as ClapParser;
+use ignore::WalkBuilder;
+use petgraph::algo::tarjan_scc;
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::Direction;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use tree_sitter::{Node, Parser as TsParser};
+
+#[derive(ClapParser, Debug)]
+#[command(
+    name = "code-atlas",
+    version,
+    about = "Deterministic AST Codebase Atlas & Dependency Graph Generator for AI Handoffs"
+)]
+struct Cli {
+    /// Project root directory to scan
+    #[arg(short, long, default_value = ".")]
+    path: PathBuf,
+
+    /// Output folder for generated files
+    #[arg(short, long, default_value = ".atlas")]
+    out: PathBuf,
+
+    /// Optional relative file path to build a surgical blast-radius slice
+    #[arg(short, long)]
+    focus: Option<String>,
+
+    /// Maximum AST symbols per file in CODEBASE_ATLAS.md
+    #[arg(long, default_value_t = 25)]
+    max_symbols: usize,
+
+    /// Create a starter .atlas.json config file in the project root
+    #[arg(long)]
+    init: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct AtlasConfig {
+    project: Option<String>,
+    #[serde(default)]
+    rules: Vec<String>,
+    #[serde(default)]
+    ignore: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct FileMeta {
+    file: String,
+    lang: String,
+    lines: usize,
+    raw_imports: Vec<String>,
+    symbols: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct EdgeInfo {
+    from: String,
+    to: String,
+}
+
+#[derive(Serialize)]
+struct GraphJson {
+    project: String,
+    total_files: usize,
+    total_edges: usize,
+    circular_dependencies: Vec<Vec<String>>,
+    nodes: Vec<FileMeta>,
+    edges: Vec<EdgeInfo>,
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn normalize_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_string()),
+            _ => {}
+        }
+    }
+    parts.join("/")
+}
+
+fn get_parser(ext: &str) -> Option<(TsParser, &'static str)> {
+    let mut parser = TsParser::new();
+    match ext {
+        "js" | "jsx" | "mjs" | "cjs" => {
+            parser
+                .set_language(&tree_sitter_javascript::LANGUAGE.into())
+                .ok()?;
+            Some((parser, "javascript"))
+        }
+        "ts" => {
+            parser
+                .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+                .ok()?;
+            Some((parser, "typescript"))
+        }
+        "tsx" => {
+            parser
+                .set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+                .ok()?;
+            Some((parser, "tsx"))
+        }
+        "py" => {
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .ok()?;
+            Some((parser, "python"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_quoted(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' || chars[i] == '"' {
+            let quote = chars[i];
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != quote {
+                i += 1;
+            }
+            if i < chars.len() {
+                let s: String = chars[start..i].iter().collect();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn walk_ast(
+    node: Node,
+    src: &str,
+    lang: &str,
+    imports: &mut Vec<String>,
+    symbols: &mut Vec<String>,
+) {
+    let kind = node.kind();
+    let raw = src.get(node.byte_range()).unwrap_or("");
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    let line_no = node.start_position().row + 1;
+
+    if lang == "python" {
+        if kind == "import_from_statement" {
+            let parts: Vec<&str> = first_line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[0] == "from" {
+                imports.push(parts[1].to_string());
+            }
+        } else if kind == "import_statement" {
+            if let Some(rest) = first_line.strip_prefix("import ") {
+                for item in rest.split(',') {
+                    if let Some(mod_name) = item.trim().split_whitespace().next() {
+                        imports.push(mod_name.to_string());
+                    }
+                }
+            }
+        } else if matches!(kind, "function_definition" | "class_definition") {
+            symbols.push(format!("L{}: {}", line_no, truncate(first_line, 160)));
+        }
+    } else {
+        if kind == "import_statement" || kind == "export_statement" {
+            if let Some(source_node) = node.child_by_field_name("source") {
+                let spec = src
+                    .get(source_node.byte_range())
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '\'' || c == '"');
+                if !spec.is_empty() {
+                    imports.push(spec.to_string());
+                }
+            }
+        } else if kind == "call_expression"
+            && (first_line.starts_with("require(") || first_line.starts_with("import("))
+        {
+            for q in extract_quoted(first_line) {
+                imports.push(q);
+            }
+        }
+
+        if matches!(
+            kind,
+            "function_declaration"
+                | "class_declaration"
+                | "method_definition"
+                | "interface_declaration"
+                | "type_alias_declaration"
+        ) {
+            symbols.push(format!("L{}: {}", line_no, truncate(first_line, 160)));
+        } else if kind == "lexical_declaration"
+            && node.parent().map(|p| p.kind()) == Some("export_statement")
+        {
+            symbols.push(format!("L{}: export {}", line_no, truncate(first_line, 155)));
+        } else if kind == "variable_declarator"
+            && first_line.contains("=>")
+            && node
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|gp| gp.kind())
+                != Some("export_statement")
+        {
+            symbols.push(format!("L{}: const {}", line_no, truncate(first_line, 155)));
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        walk_ast(child, src, lang, imports, symbols);
+    }
+}
+
+fn resolve_import(
+    src_rel: &str,
+    lang: &str,
+    spec: &str,
+    all_files: &HashSet<String>,
+) -> Option<String> {
+    let parent = Path::new(src_rel).parent().unwrap_or_else(|| Path::new(""));
+
+    if lang == "python" {
+        let dots = spec.chars().take_while(|&c| c == '.').count();
+        let rest = &spec[dots..];
+        let base_dir = if dots > 0 {
+            let mut p = parent.to_path_buf();
+            for _ in 1..dots {
+                p.pop();
+            }
+            p
+        } else {
+            PathBuf::new()
+        };
+        let joined = if rest.is_empty() {
+            base_dir
+        } else {
+            base_dir.join(rest.replace('.', "/"))
+        };
+        let norm = normalize_path(&joined);
+        for suffix in [".py", "/__init__.py"] {
+            let cand = format!("{}{}", norm, suffix);
+            if all_files.contains(&cand) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+
+    let mut bases: Vec<String> = Vec::new();
+    if spec.starts_with('.') {
+        bases.push(normalize_path(&parent.join(spec)));
+    } else if let Some(stripped) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
+        bases.push(normalize_path(Path::new(stripped)));
+        bases.push(normalize_path(&Path::new("src").join(stripped)));
+    } else {
+        return None;
+    }
+
+    let suffixes = [
+        "",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".scss",
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.jsx",
+    ];
+    for base in bases {
+        for suffix in suffixes {
+            let cand = format!("{}{}", base, suffix);
+            if all_files.contains(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn run_git(root: &Path, args: &[&str]) -> String {
+    Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "N/A".to_string())
+}
+
+fn transitive_callers(graph: &DiGraph<String, ()>, start: NodeIndex) -> Vec<String> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    let mut out = Vec::new();
+
+    while let Some(curr) = queue.pop_front() {
+        for caller in graph.neighbors_directed(curr, Direction::Incoming) {
+            if visited.insert(caller) {
+                out.push(graph[caller].clone());
+                queue.push_back(caller);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let root = fs::canonicalize(&cli.path)?;
+
+    if cli.init {
+        let cfg_file = root.join(".atlas.json");
+        if cfg_file.exists() {
+            println!(".atlas.json already exists: {}", cfg_file.display());
+        } else {
+            let starter = serde_json::json!({
+                "project": root.file_name().and_then(|n| n.to_str()).unwrap_or("my-project"),
+                "rules": [
+                    "Do not rewrite untouched modules",
+                    "Preserve existing types and exported contracts"
+                ],
+                "ignore": ["legacy", "tmp"]
+            });
+            fs::write(&cfg_file, serde_json::to_string_pretty(&starter)?)?;
+            println!("Created starter config: {}", cfg_file.display());
+        }
+        return Ok(());
+    }
+
+    let out_dir = if cli.out.is_absolute() {
+        cli.out.clone()
+    } else {
+        root.join(&cli.out)
+    };
+    fs::create_dir_all(&out_dir)?;
+
+    let cfg_path = root.join(".atlas.json");
+    let cfg: AtlasConfig = if cfg_path.exists() {
+        serde_json::from_str(&fs::read_to_string(&cfg_path)?).unwrap_or_default()
+    } else {
+        AtlasConfig::default()
+    };
+
+    let project_name = cfg.project.clone().unwrap_or_else(|| {
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project")
+            .to_string()
+    });
+
+    let mut skip_dirs: HashSet<String> = [
+        "node_modules",
+        "target",
+        ".next",
+        "dist",
+        "build",
+        "coverage",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".atlas",
+        ".git",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for extra in cfg.ignore {
+        skip_dirs.insert(extra);
+    }
+
+    let mut files: Vec<FileMeta> = Vec::new();
+
+    for entry in WalkBuilder::new(&root)
+        .hidden(true)
+        .filter_entry(move |e| {
+            let name = e.file_name().to_string_lossy();
+            !skip_dirs.contains(name.as_ref())
+        })
+        .build()
+        .flatten()
+    {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let path = entry.path();
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        let is_style = matches!(ext, "css" | "scss");
+        let parser_opt = get_parser(ext);
+
+        if parser_opt.is_none() && !is_style {
+            continue;
+        }
+
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+
+        let (imports, symbols, lang) = if let Some((mut parser, lang)) = parser_opt {
+            let Some(tree) = parser.parse(&content, None) else {
+                continue;
+            };
+            let mut imports = Vec::new();
+            let mut symbols = Vec::new();
+            walk_ast(tree.root_node(), &content, lang, &mut imports, &mut symbols);
+            imports.sort();
+            imports.dedup();
+            (imports, symbols, lang.to_string())
+        } else {
+            let mut imports = Vec::new();
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("@import") {
+                    imports.extend(extract_quoted(trimmed));
+                }
+            }
+            imports.sort();
+            imports.dedup();
+            (imports, Vec::new(), ext.to_string())
+        };
+
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        files.push(FileMeta {
+            file: rel,
+            lang,
+            lines: content.lines().count(),
+            raw_imports: imports,
+            symbols,
+        });
+    }
+
+    files.sort_by(|a, b| a.file.cmp(&b.file));
+    let all_files_set: HashSet<String> = files.iter().map(|f| f.file.clone()).collect();
+    let meta_map: HashMap<String, &FileMeta> =
+        files.iter().map(|f| (f.file.clone(), f)).collect();
+
+    let mut graph = DiGraph::<String, ()>::new();
+    let mut idx_map: HashMap<String, NodeIndex> = HashMap::new();
+    for f in &files {
+        let idx = graph.add_node(f.file.clone());
+        idx_map.insert(f.file.clone(), idx);
+    }
+
+    let mut edges_out: Vec<EdgeInfo> = Vec::new();
+    for f in &files {
+        let u = idx_map[&f.file];
+        for spec in &f.raw_imports {
+            if let Some(target) = resolve_import(&f.file, &f.lang, spec, &all_files_set) {
+                if target != f.file {
+                    let v = idx_map[&target];
+                    if !graph.contains_edge(u, v) {
+                        graph.add_edge(u, v, ());
+                        edges_out.push(EdgeInfo {
+                            from: f.file.clone(),
+                            to: target,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let cycles: Vec<Vec<String>> = tarjan_scc(&graph)
+        .into_iter()
+        .filter(|scc| scc.len() > 1)
+        .map(|scc| scc.into_iter().map(|i| graph[i].clone()).collect())
+        .collect();
+
+    let mut hubs: Vec<(&str, usize)> = files
+        .iter()
+        .map(|f| {
+            let deg = graph
+                .neighbors_directed(idx_map[&f.file], Direction::Incoming)
+                .count();
+            (f.file.as_str(), deg)
+        })
+        .filter(|(_, deg)| *deg > 0)
+        .collect();
+    hubs.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // 1. DEPENDENCY_GRAPH.mmd
+    let mut mmd = String::from("flowchart TD\n");
+    let mut mmd_ids: HashMap<&str, String> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        let id = format!("N{}", i);
+        mmd_ids.insert(f.file.as_str(), id.clone());
+        mmd.push_str(&format!("  {}[\"{}\"]\n", id, f.file.replace('"', "'")));
+    }
+    for e in &edges_out {
+        mmd.push_str(&format!(
+            "  {} --> {}\n",
+            mmd_ids[e.from.as_str()],
+            mmd_ids[e.to.as_str()]
+        ));
+    }
+    fs::write(out_dir.join("DEPENDENCY_GRAPH.mmd"), mmd)?;
+
+    // 2. DEPENDENCY_GRAPH.json
+    let json_out = GraphJson {
+        project: project_name.clone(),
+        total_files: files.len(),
+        total_edges: edges_out.len(),
+        circular_dependencies: cycles.clone(),
+        nodes: files.clone(),
+        edges: edges_out,
+    };
+    fs::write(
+        out_dir.join("DEPENDENCY_GRAPH.json"),
+        serde_json::to_string_pretty(&json_out)?,
+    )?;
+
+    // 3. CODEBASE_ATLAS.md
+    let mut md = format!(
+        "# CODEBASE ATLAS: {}\nFiles Indexed: {} | Internal Dependency Links: {}\n\n",
+        project_name,
+        files.len(),
+        json_out.total_edges
+    );
+
+    if !cfg.rules.is_empty() {
+        md.push_str("## Locked Project Rules (.atlas.json)\n");
+        for r in &cfg.rules {
+            md.push_str(&format!("- {}\n", r));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Recent Git Activity\n```text\n");
+    md.push_str(&run_git(&root, &["log", "-n", "5", "--oneline"]));
+    md.push_str("\n```\n\n");
+
+    if !hubs.is_empty() {
+        md.push_str("## Core Hub Files (High Impact - Edit Carefully)\n");
+        for (file, deg) in hubs.iter().take(10) {
+            md.push_str(&format!("- `{}` — imported by **{}** files\n", file, deg));
+        }
+        md.push('\n');
+    }
+
+    if !cycles.is_empty() {
+        md.push_str("## Circular Dependencies Detected\n");
+        for c in &cycles {
+            md.push_str(&format!("- {}\n", c.join(" <-> ")));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Module Map & AST Contracts\n");
+    for f in &files {
+        let u = idx_map[&f.file];
+        let mut deps: Vec<String> = graph
+            .neighbors_directed(u, Direction::Outgoing)
+            .map(|n| graph[n].clone())
+            .collect();
+        deps.sort();
+        let mut callers: Vec<String> = graph
+            .neighbors_directed(u, Direction::Incoming)
+            .map(|n| graph[n].clone())
+            .collect();
+        callers.sort();
+
+        md.push_str(&format!("### `{}` ({} lines)\n", f.file, f.lines));
+        md.push_str(&format!(
+            "- **Depends on:** {}\n",
+            if deps.is_empty() {
+                "None".to_string()
+            } else {
+                deps.iter()
+                    .map(|d| format!("`{}`", d))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ));
+        md.push_str(&format!(
+            "- **Used by:** {}\n",
+            if callers.is_empty() {
+                "None".to_string()
+            } else {
+                callers
+                    .iter()
+                    .map(|c| format!("`{}`", c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ));
+        md.push_str("- **AST Symbols:**\n");
+        if f.symbols.is_empty() {
+            md.push_str("  - None\n");
+        } else {
+            for s in f.symbols.iter().take(cli.max_symbols) {
+                md.push_str(&format!("  - `{}`\n", s));
+            }
+        }
+        md.push('\n');
+    }
+    fs::write(out_dir.join("CODEBASE_ATLAS.md"), md)?;
+
+    // 4. Optional Surgical Focus Slice (--focus <file>)
+    if let Some(focus_raw) = cli.focus {
+        let focus_rel = focus_raw
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_string();
+        if let Some(&target_idx) = idx_map.get(&focus_rel) {
+            let full_code = fs::read_to_string(root.join(&focus_rel)).unwrap_or_default();
+            let direct_deps: Vec<String> = graph
+                .neighbors_directed(target_idx, Direction::Outgoing)
+                .map(|n| graph[n].clone())
+                .collect();
+            let direct_callers: Vec<String> = graph
+                .neighbors_directed(target_idx, Direction::Incoming)
+                .map(|n| graph[n].clone())
+                .collect();
+            let blast_radius = transitive_callers(&graph, target_idx);
+
+            let mut slice = format!(
+                "# SURGICAL FOCUS SLICE: `{}`\nProject: {}\n\n",
+                focus_rel, project_name
+            );
+            slice.push_str(&format!(
+                "## 1. TARGET FILE FULL CODE\n```{}\n{}\n```\n\n",
+                meta_map[&focus_rel].lang, full_code
+            ));
+            slice.push_str("## 2. UPSTREAM DEPENDENCIES (Contracts Only)\n");
+            for d in &direct_deps {
+                slice.push_str(&format!("### `{}`\n", d));
+                if let Some(m) = meta_map.get(d) {
+                    for sym in &m.symbols {
+                        slice.push_str(&format!("- `{}`\n", sym));
+                    }
+                }
+            }
+            slice.push_str("\n## 3. DIRECT CALLERS (Must Not Break)\n");
+            for c in &direct_callers {
+                slice.push_str(&format!("- `{}`\n", c));
+            }
+            slice.push_str(&format!(
+                "\n## 4. FULL TRANSITIVE BLAST RADIUS ({} files)\n",
+                blast_radius.len()
+            ));
+            for b in &blast_radius {
+                slice.push_str(&format!("- `{}`\n", b));
+            }
+            fs::write(out_dir.join("FOCUS_SLICE.md"), slice)?;
+            println!(
+                "Generated surgical slice: {}",
+                out_dir.join("FOCUS_SLICE.md").display()
+            );
+        } else {
+            eprintln!("Focus file not found in indexed graph: {}", focus_rel);
+        }
+    }
+
+    println!(
+        "Code Atlas v1.1 complete: {} files, {} links -> {}",
+        files.len(),
+        json_out.total_edges,
+        out_dir.display()
+    );
+    Ok(())
+}

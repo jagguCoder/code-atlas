@@ -1,0 +1,21 @@
+{
+  "name": "code-atlas-vscode",
+  "displayName": "Code Atlas",
+  "description": "Generate AST Codebase Atlas, Dependency Graph, and Surgical Focus Slices",
+  "version": "1.0.0",
+  "publisher": "local-dev",
+  "engines": { "vscode": "^1.75.0" },
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeAtlas.generate",
+        "title": "Code Atlas: Generate Full Atlas & Graph"
+      },
+      {
+        "command": "codeAtlas.focusFile",
+        "title": "Code Atlas: Slice Active File (Blast Radius)"
+      }
+    ]
+  }
+}
