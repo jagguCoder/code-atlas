@@ -14,7 +14,7 @@ use tree_sitter::{Node, Parser as TsParser};
 #[command(
     name = "code-atlas",
     version,
-    about = "Deterministic AST Codebase Atlas & Dependency Graph Generator for AI Handoffs"
+    about = "Deterministic AST Codebase Atlas, Surgical Slicer & AI Patch Bridge"
 )]
 struct Cli {
     /// Project root directory to scan
@@ -25,7 +25,7 @@ struct Cli {
     #[arg(short, long, default_value = ".atlas")]
     out: PathBuf,
 
-    /// Optional relative file path to build a surgical blast-radius slice
+    /// Relative file path to build a surgical blast-radius slice
     #[arg(short, long)]
     focus: Option<String>,
 
@@ -36,11 +36,28 @@ struct Cli {
     /// Create a starter .atlas.json config file in the project root
     #[arg(long)]
     init: bool,
+
+    /// Create a Playwright visual audit script at .atlas/visual-audit.mjs
+    #[arg(long)]
+    init_audit: bool,
+
+    /// Generate a compact .atlas/HANDOFF.md pack for a fresh AI chat
+    #[arg(long)]
+    handoff: bool,
+
+    /// Apply AI-generated SEARCH/REPLACE patch blocks from a file (e.g. .atlas/PATCH.md)
+    #[arg(long)]
+    apply: Option<PathBuf>,
+
+    /// Run a build/test command and save compact failure logs to .atlas/LAST_ERROR.txt
+    #[arg(long)]
+    verify: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct AtlasConfig {
     project: Option<String>,
+    verify_cmd: Option<String>,
     #[serde(default)]
     rules: Vec<String>,
     #[serde(default)]
@@ -72,6 +89,12 @@ struct GraphJson {
     edges: Vec<EdgeInfo>,
 }
 
+struct PatchBlock {
+    file: String,
+    search: String,
+    replace: String,
+}
+
 fn truncate(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -89,6 +112,303 @@ fn normalize_path(path: &Path) -> String {
         }
     }
     parts.join("/")
+}
+
+fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut blocks = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix("FILE:") {
+            let f = rest
+                .trim()
+                .trim_matches('`')
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            if !f.is_empty() {
+                current_file = Some(f);
+            }
+            i += 1;
+            continue;
+        }
+
+        if trimmed == "<<<<<<< SEARCH" {
+            let file = current_file.clone().ok_or_else(|| {
+                format!(
+                    "Line {}: Found '<<<<<<< SEARCH' without a preceding 'FILE: <path>' header.",
+                    i + 1
+                )
+            })?;
+            i += 1;
+            let mut search_lines: Vec<&str> = Vec::new();
+            while i < lines.len() && lines[i].trim() != "=======" {
+                search_lines.push(lines[i]);
+                i += 1;
+            }
+            if i >= lines.len() {
+                return Err(format!("Unterminated SEARCH block for '{}'", file));
+            }
+            i += 1;
+            let mut replace_lines: Vec<&str> = Vec::new();
+            while i < lines.len() && lines[i].trim() != ">>>>>>> REPLACE" {
+                replace_lines.push(lines[i]);
+                i += 1;
+            }
+            if i >= lines.len() {
+                return Err(format!("Unterminated REPLACE block for '{}'", file));
+            }
+            i += 1;
+
+            blocks.push(PatchBlock {
+                file,
+                search: search_lines.join("\n"),
+                replace: replace_lines.join("\n"),
+            });
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if blocks.is_empty() {
+        return Err(
+            "No valid FILE + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks found.".to_string(),
+        );
+    }
+    Ok(blocks)
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    for c in p.components() {
+        if matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_patch_file(root: &Path, patch_path: &Path) -> Result<(usize, usize), String> {
+    let resolved = if patch_path.is_absolute() {
+        patch_path.to_path_buf()
+    } else {
+        root.join(patch_path)
+    };
+    let raw = fs::read_to_string(&resolved)
+        .map_err(|e| format!("Could not read patch file '{}': {}", resolved.display(), e))?;
+
+    let blocks = parse_patch_blocks(&raw)?;
+    let mut staged: HashMap<String, String> = HashMap::new();
+
+    for (idx, block) in blocks.iter().enumerate() {
+        if !is_safe_relative_path(&block.file) {
+            return Err(format!(
+                "Unsafe path rejected in block #{}: '{}'",
+                idx + 1,
+                block.file
+            ));
+        }
+        let target = root.join(&block.file);
+
+        if block.search.is_empty() {
+            staged.insert(block.file.clone(), block.replace.clone());
+            continue;
+        }
+
+        let current = if let Some(existing) = staged.get(&block.file) {
+            existing.clone()
+        } else {
+            fs::read_to_string(&target)
+                .map_err(|_| {
+                    format!(
+                        "Block #{} failed: target file '{}' does not exist.",
+                        idx + 1,
+                        block.file
+                    )
+                })?
+                .replace("\r\n", "\n")
+        };
+
+        let count = current.matches(&block.search).count();
+        if count == 0 {
+            return Err(format!(
+                "Block #{} failed: SEARCH snippet not found in '{}'. No files were modified.",
+                idx + 1,
+                block.file
+            ));
+        }
+        if count > 1 {
+            return Err(format!(
+                "Block #{} failed: SEARCH snippet matched {} times in '{}' (ambiguous). Include 2 more context lines. No files were modified.",
+                idx + 1,
+                count,
+                block.file
+            ));
+        }
+
+        let updated = current.replacen(&block.search, &block.replace, 1);
+        staged.insert(block.file.clone(), updated);
+    }
+
+    let mut touched: Vec<String> = staged.keys().cloned().collect();
+    touched.sort();
+    for rel in &touched {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&target, &staged[rel]).map_err(|e| e.to_string())?;
+        println!("Patched: {}", rel);
+    }
+
+    Ok((touched.len(), blocks.len()))
+}
+
+fn run_verify_cmd(
+    root: &Path,
+    out_dir: &Path,
+    cmd_str: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    println!("Running verify: {}", cmd_str);
+    let output = if cfg!(target_os = "windows") {
+        Command::new("cmd")
+            .args(["/C", cmd_str])
+            .current_dir(root)
+            .output()?
+    } else {
+        Command::new("sh")
+            .args(["-c", cmd_str])
+            .current_dir(root)
+            .output()?
+    };
+
+    let err_log = out_dir.join("LAST_ERROR.txt");
+    if output.status.success() {
+        if err_log.exists() {
+            let _ = fs::remove_file(&err_log);
+        }
+        println!("Verify PASSED: {}", cmd_str);
+        Ok(true)
+    } else {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = format!("{}\n{}", stdout.trim(), stderr.trim());
+        let lines: Vec<&str> = combined
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let start = lines.len().saturating_sub(60);
+        let trimmed = lines[start..].join("\n");
+        let report = format!(
+            "COMMAND: {}\nEXIT CODE: {:?}\n\n{}",
+            cmd_str,
+            output.status.code(),
+            trimmed
+        );
+        fs::write(&err_log, &report)?;
+        eprintln!(
+            "Verify FAILED (saved compact log to {}):\n{}",
+            err_log.display(),
+            trimmed
+        );
+        Ok(false)
+    }
+}
+
+fn write_visual_audit_script(out_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let script_path = out_dir.join("visual-audit.mjs");
+    let script = r##"import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const input = process.argv[2];
+if (!input) {
+  console.error("Usage: node .atlas/visual-audit.mjs <path-to-html-or-url>");
+  process.exit(1);
+}
+
+let playwright;
+try {
+  playwright = await import("playwright");
+} catch {
+  console.error("Playwright not installed. Run once: npm i -D playwright && npx playwright install chromium");
+  process.exit(1);
+}
+
+const targetUrl = /^https?:\/\//i.test(input)
+  ? input
+  : pathToFileURL(path.resolve(input)).href;
+
+const outDir = path.resolve(".atlas");
+fs.mkdirSync(outDir, { recursive: true });
+
+const browser = await playwright.chromium.launch();
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+await page.goto(targetUrl, { waitUntil: "networkidle" });
+await page.waitForTimeout(300);
+
+const report = await page.evaluate(() => {
+  const vw = window.innerWidth;
+  const docOverflowX = Math.max(0, document.documentElement.scrollWidth - vw);
+  const brokenImages = [];
+  const clippedOrOverflow = [];
+
+  for (const img of Array.from(document.querySelectorAll("img"))) {
+    if (!img.complete || img.naturalWidth === 0) {
+      brokenImages.push(img.getAttribute("src")?.slice(0, 80) || "inline-img");
+    }
+  }
+
+  for (const el of Array.from(document.querySelectorAll("*"))) {
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    if (r.right > vw + 2) {
+      clippedOrOverflow.push({
+        tag: el.tagName.toLowerCase(),
+        id: el.id || undefined,
+        cls: typeof el.className === "string" ? el.className.slice(0, 60) : undefined,
+        right: Math.round(r.right),
+        overflowPx: Math.round(r.right - vw),
+      });
+    }
+  }
+
+  return {
+    viewport: { width: vw, height: window.innerHeight },
+    documentSize: {
+      width: document.documentElement.scrollWidth,
+      height: document.documentElement.scrollHeight,
+    },
+    horizontalOverflowPx: docOverflowX,
+    brokenImageCount: brokenImages.length,
+    brokenImages: brokenImages.slice(0, 10),
+    overflowElementsCount: clippedOrOverflow.length,
+    overflowElements: clippedOrOverflow.slice(0, 15),
+  };
+});
+
+await page.screenshot({
+  path: path.join(outDir, "audit-screenshot.png"),
+  fullPage: true,
+});
+fs.writeFileSync(
+  path.join(outDir, "audit-report.json"),
+  JSON.stringify(report, null, 2)
+);
+
+await browser.close();
+console.log("Visual audit complete -> .atlas/audit-report.json + .atlas/audit-screenshot.png");
+"##;
+    fs::write(&script_path, script)?;
+    Ok(script_path)
 }
 
 fn get_parser(ext: &str) -> Option<(TsParser, &'static str)> {
@@ -338,9 +658,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             let starter = serde_json::json!({
                 "project": root.file_name().and_then(|n| n.to_str()).unwrap_or("my-project"),
+                "verify_cmd": "npm run build",
                 "rules": [
                     "Do not rewrite untouched modules",
-                    "Preserve existing types and exported contracts"
+                    "Preserve existing types and exported contracts",
+                    "Output surgical SEARCH/REPLACE blocks only; never rewrite full files"
                 ],
                 "ignore": ["legacy", "tmp"]
             });
@@ -357,12 +679,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     fs::create_dir_all(&out_dir)?;
 
+    if cli.init_audit {
+        let p = write_visual_audit_script(&out_dir)?;
+        println!("Created visual audit script: {}", p.display());
+        println!("Run with: node .atlas/visual-audit.mjs <path-to-html-or-url>");
+        return Ok(());
+    }
+
     let cfg_path = root.join(".atlas.json");
     let cfg: AtlasConfig = if cfg_path.exists() {
         serde_json::from_str(&fs::read_to_string(&cfg_path)?).unwrap_or_default()
     } else {
         AtlasConfig::default()
     };
+
+    let mut verify_failed = false;
+    if let Some(patch_path) = &cli.apply {
+        match apply_patch_file(&root, patch_path) {
+            Ok((file_count, block_count)) => {
+                println!(
+                    "Applied {} surgical patch block(s) across {} file(s).",
+                    block_count, file_count
+                );
+            }
+            Err(err) => {
+                eprintln!("{}", err);
+                std::process::exit(1);
+            }
+        }
+        let verify_cmd = cli.verify.clone().or_else(|| cfg.verify_cmd.clone());
+        if let Some(cmd) = verify_cmd {
+            if !run_verify_cmd(&root, &out_dir, &cmd)? {
+                verify_failed = true;
+            }
+        }
+        if !cli.handoff && cli.focus.is_none() {
+            if verify_failed {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    } else if let Some(cmd) = &cli.verify {
+        if !run_verify_cmd(&root, &out_dir, cmd)? {
+            verify_failed = true;
+        }
+        if !cli.handoff && cli.focus.is_none() {
+            if verify_failed {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+    }
 
     let project_name = cfg.project.clone().unwrap_or_else(|| {
         root.file_name()
@@ -387,8 +754,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    for extra in cfg.ignore {
-        skip_dirs.insert(extra);
+    for extra in &cfg.ignore {
+        skip_dirs.insert(extra.clone());
     }
 
     let mut files: Vec<FileMeta> = Vec::new();
@@ -505,7 +872,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     hubs.sort_by(|a, b| b.1.cmp(&a.1));
 
-    // 1. DEPENDENCY_GRAPH.mmd
     let mut mmd = String::from("flowchart TD\n");
     let mut mmd_ids: HashMap<&str, String> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -522,7 +888,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::write(out_dir.join("DEPENDENCY_GRAPH.mmd"), mmd)?;
 
-    // 2. DEPENDENCY_GRAPH.json
     let json_out = GraphJson {
         project: project_name.clone(),
         total_files: files.len(),
@@ -536,7 +901,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string_pretty(&json_out)?,
     )?;
 
-    // 3. CODEBASE_ATLAS.md
     let mut md = format!(
         "# CODEBASE ATLAS: {}\nFiles Indexed: {} | Internal Dependency Links: {}\n\n",
         project_name,
@@ -622,8 +986,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     fs::write(out_dir.join("CODEBASE_ATLAS.md"), md)?;
 
-    // 4. Optional Surgical Focus Slice (--focus <file>)
-    if let Some(focus_raw) = cli.focus {
+    let mut focus_slice_content: Option<String> = None;
+    if let Some(focus_raw) = &cli.focus {
         let focus_rel = focus_raw
             .replace('\\', "/")
             .trim_start_matches("./")
@@ -668,21 +1032,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for b in &blast_radius {
                 slice.push_str(&format!("- `{}`\n", b));
             }
-            fs::write(out_dir.join("FOCUS_SLICE.md"), slice)?;
+            fs::write(out_dir.join("FOCUS_SLICE.md"), &slice)?;
             println!(
                 "Generated surgical slice: {}",
                 out_dir.join("FOCUS_SLICE.md").display()
             );
+            focus_slice_content = Some(slice);
         } else {
             eprintln!("Focus file not found in indexed graph: {}", focus_rel);
         }
     }
 
+    if cli.handoff {
+        let mut h = format!("# FRESH CHAT HANDOFF: {}\n\n", project_name);
+        h.push_str("## STRICT AI OUTPUT PROTOCOL (FOLLOW EXACTLY)\n");
+        h.push_str("- NEVER rewrite full files or output `cat << 'EOF'` scripts.\n");
+        h.push_str("- Reply ONLY with surgical patch blocks in this exact format so `code-atlas --apply .atlas/PATCH.md` can apply them automatically:\n");
+        h.push_str("```text\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (include 2 unchanged lines for uniqueness)\n=======\nupdated lines\n>>>>>>> REPLACE\n```\n");
+        h.push_str("- To create a new file, leave the SEARCH section empty.\n\n");
+
+        if !cfg.rules.is_empty() {
+            h.push_str("## LOCKED PROJECT RULES\n");
+            for r in &cfg.rules {
+                h.push_str(&format!("- {}\n", r));
+            }
+            h.push('\n');
+        }
+
+        let err_path = out_dir.join("LAST_ERROR.txt");
+        if err_path.exists() {
+            if let Ok(err_txt) = fs::read_to_string(&err_path) {
+                if !err_txt.trim().is_empty() {
+                    h.push_str("## LAST BUILD / TEST ERROR\n```text\n");
+                    h.push_str(err_txt.trim());
+                    h.push_str("\n```\n\n");
+                }
+            }
+        }
+
+        let audit_path = out_dir.join("audit-report.json");
+        if audit_path.exists() {
+            if let Ok(audit_txt) = fs::read_to_string(&audit_path) {
+                if !audit_txt.trim().is_empty() && audit_txt.len() <= 4096 {
+                    h.push_str("## LATEST VISUAL AUDIT REPORT (.atlas/audit-report.json)\n```json\n");
+                    h.push_str(audit_txt.trim());
+                    h.push_str("\n```\n\n");
+                }
+            }
+        }
+
+        h.push_str("## WORKING TREE STATUS\n```text\n");
+        h.push_str(&run_git(&root, &["status", "-s"]));
+        h.push_str("\n---\n");
+        h.push_str(&run_git(&root, &["diff", "--stat"]));
+        h.push_str("\n```\n\n");
+
+        h.push_str(&format!(
+            "## COMPACT REPO MAP ({} files, {} links)\n",
+            files.len(),
+            json_out.total_edges
+        ));
+        for f in &files {
+            h.push_str(&format!("- `{}` ({} lines, {})\n", f.file, f.lines, f.lang));
+        }
+        h.push('\n');
+
+        if let Some(slice) = focus_slice_content {
+            h.push_str("---\n\n");
+            h.push_str(&slice);
+        }
+
+        fs::write(out_dir.join("HANDOFF.md"), h)?;
+        println!(
+            "Generated fresh-chat handoff: {}",
+            out_dir.join("HANDOFF.md").display()
+        );
+    }
+
     println!(
-        "Code Atlas v1.1 complete: {} files, {} links -> {}",
+        "Code Atlas v1.2 complete: {} files, {} links -> {}",
         files.len(),
         json_out.total_edges,
         out_dir.display()
     );
+
+    if verify_failed {
+        std::process::exit(1);
+    }
     Ok(())
 }

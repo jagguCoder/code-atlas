@@ -1,10 +1,16 @@
 {
   "name": "code-atlas-vscode",
   "displayName": "Code Atlas",
-  "description": "Generate AST Codebase Atlas, Dependency Graph, and Surgical Focus Slices",
-  "version": "1.0.0",
-  "publisher": "local-dev",
-  "engines": { "vscode": "^1.75.0" },
+  "description": "Deterministic AST Codebase Atlas, Surgical Slicer & AI Patch Bridge",
+  "version": "1.2.0",
+  "publisher": "jagguCoder",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
   "main": "./extension.js",
   "contributes": {
     "commands": [
@@ -13,8 +19,16 @@
         "title": "Code Atlas: Generate Full Atlas & Graph"
       },
       {
-        "command": "codeAtlas.focusFile",
+        "command": "codeAtlas.focusActive",
         "title": "Code Atlas: Slice Active File (Blast Radius)"
+      },
+      {
+        "command": "codeAtlas.handoffActive",
+        "title": "Code Atlas: Fresh Chat Handoff (Active File)"
+      },
+      {
+        "command": "codeAtlas.applyPatch",
+        "title": "Code Atlas: Apply AI Patch (.atlas/PATCH.md)"
       }
     ]
   }
