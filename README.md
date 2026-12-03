@@ -4,15 +4,15 @@ Deterministic AST-based codebase mapper, dependency graph generator, **surgical 
 
 Think of it as **Google Maps + X-Ray + Surgical Patcher for your codebase**—giving AI assistants full architectural clarity while cutting token usage by 75–90%.
 
-> **For AI Assistants:** Read [`AI_GUIDE.md`](./AI_GUIDE.md) (also auto-created inside `.atlas/AI_GUIDE.md` in every project).
+> **For AI Assistants:** Read [`AI_GUIDE.md`](./AI_GUIDE.md) (also auto-created inside `atlas/AI_GUIDE.md` in every project).
 
 ---
 
-## What's New in v1.3.0
+## What's New in v1.3.1
 
-- **Cold-Start Folder Tree (`.atlas/PROJECT_TREE.txt`):** Ultra-compact ASCII directory tree with line counts so a new AI understands the full repo layout in ~30 lines.
+- **Cold-Start Folder Tree (`atlas/PROJECT_TREE.txt`):** Ultra-compact ASCII directory tree with line counts so a new AI understands the full repo layout in ~30 lines.
 - **Line-Range Slicing (`--lines START:END`):** Slice only the exact lines you want to edit (e.g. `code-atlas --focus src/code.ts --lines 120:180 --handoff`) instead of dumping 500-line files.
-- **Auto `.atlas/AI_GUIDE.md`:** Automatically generated on `--init` and first run so every repo carries its own AI operating manual.
+- **Auto `atlas/AI_GUIDE.md`:** Automatically generated on `--init` and first run so every repo carries its own AI operating manual.
 - **VS Code Selected-Lines Handoff:** Highlight lines in VS Code -> run `Code Atlas: Fresh Chat Handoff (Selected Lines - Low Token)`.
 - **Leaner Default Atlas:** `--max-symbols` defaults to `12` to keep `CODEBASE_ATLAS.md` compact.
 
@@ -64,14 +64,14 @@ cargo install --git https://github.com/jagguCoder/code-atlas.git
 
 **macOS / Linux:**
 ```bash
-curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.3.0.vsix -o code-atlas.vsix
+curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.3.1.vsix -o code-atlas.vsix
 code --install-extension code-atlas.vsix
 rm code-atlas.vsix
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.3.0.vsix" -OutFile "code-atlas.vsix"
+Invoke-WebRequest -Uri "https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.3.1.vsix" -OutFile "code-atlas.vsix"
 code --install-extension code-atlas.vsix
 Remove-Item code-atlas.vsix
 ```
@@ -80,11 +80,11 @@ Remove-Item code-atlas.vsix
 
 ## Ultra Low-Token Daily Loop
 
-1. **One-Time Setup:** `code-atlas --init` (creates `.atlas.json` + `.atlas/AI_GUIDE.md`).
-2. **Cold-Start / Full Overview:** `code-atlas` -> share `.atlas/PROJECT_TREE.txt` or `.atlas/CODEBASE_ATLAS.md`.
-3. **Surgical Edit (Low Token):** `code-atlas --focus src/code.ts --lines 120:180 --handoff` (or highlight lines in VS Code -> `Fresh Chat Handoff (Selected Lines - Low Token)`) -> upload only `.atlas/HANDOFF.md`.
-4. **Apply Patch + Auto-Verify:** Paste AI reply into `.atlas/PATCH.md` -> run `code-atlas --apply .atlas/PATCH.md`.
-5. **Visual Audit (No Videos):** `code-atlas --init-audit` then `node .atlas/visual-audit.mjs preview.html`.
+1. **One-Time Setup:** `code-atlas --init` (creates `.atlas.json` + `atlas/AI_GUIDE.md`).
+2. **Cold-Start / Full Overview:** `code-atlas` -> share `atlas/PROJECT_TREE.txt` or `atlas/CODEBASE_ATLAS.md`.
+3. **Surgical Edit (Low Token):** `code-atlas --focus src/code.ts --lines 120:180 --handoff` (or highlight lines in VS Code -> `Fresh Chat Handoff (Selected Lines - Low Token)`) -> upload only `atlas/HANDOFF.md`.
+4. **Apply Patch + Auto-Verify:** Paste AI reply into `atlas/PATCH.md` -> run `code-atlas --apply atlas/PATCH.md`.
+5. **Visual Audit (No Videos):** `code-atlas --init-audit` then `node atlas/visual-audit.mjs preview.html`.
 
 ---
 
@@ -93,14 +93,14 @@ Remove-Item code-atlas.vsix
 | Flag | Description | Default |
 | :--- | :--- | :--- |
 | `-p, --path <DIR>` | Project root directory to scan | `.` |
-| `-o, --out <DIR>` | Output folder for generated files | `.atlas` |
+| `-o, --out <DIR>` | Output folder for generated files | `atlas` |
 | `-f, --focus <FILE>` | Relative path of file for blast-radius slice | None |
 | `--lines <START:END>` | Slice only a specific line range of `--focus` | Full file |
-| `--handoff` | Generate `.atlas/HANDOFF.md` for a fresh AI chat | `false` |
+| `--handoff` | Generate `atlas/HANDOFF.md` for a fresh AI chat | `false` |
 | `--apply <FILE>` | Atomically apply `SEARCH/REPLACE` blocks from patch file | None |
-| `--verify <CMD>` | Run build/test command & log failures to `.atlas/LAST_ERROR.txt` | `verify_cmd` in `.atlas.json` |
-| `--init` | Generate `.atlas.json` + `.atlas/AI_GUIDE.md` | `false` |
-| `--init-audit` | Generate `.atlas/visual-audit.mjs` Playwright visual auditor | `false` |
+| `--verify <CMD>` | Run build/test command & log failures to `atlas/LAST_ERROR.txt` | `verify_cmd` in `.atlas.json` |
+| `--init` | Generate `.atlas.json` + `atlas/AI_GUIDE.md` | `false` |
+| `--init-audit` | Generate `atlas/visual-audit.mjs` Playwright visual auditor | `false` |
 | `--max-symbols <N>` | Max AST symbols listed per file | `12` |
 
 ## VS Code Commands (`Cmd+Shift+P` / `Ctrl+Shift+P`)
@@ -109,4 +109,4 @@ Remove-Item code-atlas.vsix
 - `Code Atlas: Slice Active File (Blast Radius)`
 - `Code Atlas: Fresh Chat Handoff (Active File)`
 - `Code Atlas: Fresh Chat Handoff (Selected Lines - Low Token)`
-- `Code Atlas: Apply AI Patch (.atlas/PATCH.md)`
+- `Code Atlas: Apply AI Patch (atlas/PATCH.md)`

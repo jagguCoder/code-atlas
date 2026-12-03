@@ -24,7 +24,7 @@ struct Cli {
     path: PathBuf,
 
     /// Output folder for generated files
-    #[arg(short, long, default_value = ".atlas")]
+    #[arg(short, long, default_value = "atlas")]
     out: PathBuf,
 
     /// Relative file path to build a surgical blast-radius slice
@@ -39,23 +39,23 @@ struct Cli {
     #[arg(long, default_value_t = 12)]
     max_symbols: usize,
 
-    /// Create starter .atlas.json and .atlas/AI_GUIDE.md in the project
+    /// Create starter .atlas.json and atlas/AI_GUIDE.md in the project
     #[arg(long)]
     init: bool,
 
-    /// Create a Playwright visual audit script at .atlas/visual-audit.mjs
+    /// Create a Playwright visual audit script at atlas/visual-audit.mjs
     #[arg(long)]
     init_audit: bool,
 
-    /// Generate a compact .atlas/HANDOFF.md pack for a fresh AI chat
+    /// Generate a compact atlas/HANDOFF.md pack for a fresh AI chat
     #[arg(long)]
     handoff: bool,
 
-    /// Apply AI-generated SEARCH/REPLACE patch blocks from a file (e.g. .atlas/PATCH.md)
+    /// Apply AI-generated SEARCH/REPLACE patch blocks from a file (e.g. atlas/PATCH.md)
     #[arg(long)]
     apply: Option<PathBuf>,
 
-    /// Run a build/test command and save compact failure logs to .atlas/LAST_ERROR.txt
+    /// Run a build/test command and save compact failure logs to atlas/LAST_ERROR.txt
     #[arg(long)]
     verify: Option<String>,
 }
@@ -210,15 +210,15 @@ You are working inside a repository indexed by `code-atlas` (a deterministic Rus
 Follow this protocol strictly to minimize token usage and prevent broken edits.\n\n\
 ## 1. Cold-Start Protocol (If You Are New to This Project)\n\n\
 If this is a fresh chat and you know nothing about the repo yet, DO NOT ask for raw source files blindly.\n\
-1. **Inspect Folder & File Tree First:** Read `.atlas/PROJECT_TREE.txt` and `.atlas.json` (locked rules + `verify_cmd`).\n\
-2. **Read the Architectural Map:** Read `.atlas/CODEBASE_ATLAS.md` for AST symbols, hub files, and dependency links.\n\
-3. **Slice Only What You Need:** Read `.atlas/FOCUS_SLICE.md` or `.atlas/HANDOFF.md`. For files >250 lines, request only the needed line range (`code-atlas --focus <file> --lines START:END --handoff`).\n\
+1. **Inspect Folder & File Tree First:** Read `atlas/PROJECT_TREE.txt` and `.atlas.json` (locked rules + `verify_cmd`).\n\
+2. **Read the Architectural Map:** Read `atlas/CODEBASE_ATLAS.md` for AST symbols, hub files, and dependency links.\n\
+3. **Slice Only What You Need:** Read `atlas/FOCUS_SLICE.md` or `atlas/HANDOFF.md`. For files >250 lines, request only the needed line range (`code-atlas --focus <file> --lines START:END --handoff`).\n\
 4. **Check Blast Radius:** Inspect Direct Callers & Transitive Blast Radius before changing any exported type or signature.\n\n\
-## 2. Exact `.atlas/` Directory Structure\n\n\
+## 2. Exact `atlas/` Directory Structure\n\n\
 {f}text\n\
 <project-root>/\n\
 ├── .atlas.json                  # Config: project, verify_cmd, locked rules, custom ignores\n\
-└── .atlas/\n\
+└── atlas/\n\
     ├── AI_GUIDE.md              # This operating manual\n\
     ├── PROJECT_TREE.txt         # Ultra-compact folder/file tree with line counts\n\
     ├── CODEBASE_ATLAS.md        # Module map, AST symbols, hubs, cycles, recent git log\n\
@@ -232,20 +232,23 @@ If this is a fresh chat and you know nothing about the repo yet, DO NOT ask for 
     ├── audit-report.json        # Overflow & broken-image metrics JSON\n\
     └── audit-screenshot.png     # Single lightweight full-page PNG\n\
 {f}\n\n\
-## 3. Mandatory Output Format (Surgical Patches Only)\n\n\
-- NEVER rewrite full files or output `cat << 'EOF'` scripts.\n\
-- ALWAYS output edits in this exact format for `code-atlas --apply .atlas/PATCH.md`:\n\n\
-{f}text\n\
+## 3. Mandatory Output Format (1-Paste Terminal Patch Only)\n\n\
+- NEVER rewrite full source files.\n\
+- ALWAYS wrap all surgical SEARCH/REPLACE blocks in ONE copy-pasteable bash command that writes `atlas/PATCH.md` and runs `code-atlas --apply atlas/PATCH.md`:\n\n\
+{f}bash\n\
+mkdir -p atlas && cat << 'ATLAS_PATCH_EOF' > atlas/PATCH.md\n\
 FILE: src/example.ts\n\
 <<<<<<< SEARCH\n\
 exact existing lines (include 2 unchanged lines for uniqueness)\n\
 =======\n\
 updated lines\n\
 >>>>>>> REPLACE\n\
+ATLAS_PATCH_EOF\n\
+code-atlas --apply atlas/PATCH.md\n\
 {f}\n\n\
 - Relative paths only. Each SEARCH block must match exactly once (atomic apply).\n\
 - Leave SEARCH empty to create a brand-new file.\n\
-- Keep explanations short (2-4 bullets); rely on `.atlas/LAST_ERROR.txt` and `.atlas/audit-report.json` instead of full logs or videos.\n",
+- Keep explanations short (2-4 bullets); rely on `atlas/LAST_ERROR.txt` and `atlas/audit-report.json` instead of full logs or videos.\n",
         f = FENCE
     );
     fs::write(&guide_path, content)?;
@@ -469,7 +472,7 @@ import { pathToFileURL } from "node:url";
 
 const input = process.argv[2];
 if (!input) {
-  console.error("Usage: node .atlas/visual-audit.mjs <path-to-html-or-url>");
+  console.error("Usage: node atlas/visual-audit.mjs <path-to-html-or-url>");
   process.exit(1);
 }
 
@@ -485,7 +488,7 @@ const targetUrl = /^https?:\/\//i.test(input)
   ? input
   : pathToFileURL(path.resolve(input)).href;
 
-const outDir = path.resolve(".atlas");
+const outDir = path.resolve("atlas");
 fs.mkdirSync(outDir, { recursive: true });
 
 const browser = await playwright.chromium.launch();
@@ -543,7 +546,7 @@ fs.writeFileSync(
 );
 
 await browser.close();
-console.log("Visual audit complete -> .atlas/audit-report.json + .atlas/audit-screenshot.png");
+console.log("Visual audit complete -> atlas/audit-report.json + atlas/audit-screenshot.png");
 "##;
     fs::write(&script_path, script)?;
     Ok(script_path)
@@ -804,9 +807,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "project": root.file_name().and_then(|n| n.to_str()).unwrap_or("my-project"),
                 "verify_cmd": "npm run build",
                 "rules": [
-                    "Read .atlas/PROJECT_TREE.txt and .atlas/CODEBASE_ATLAS.md before requesting raw files",
+                    "Read atlas/PROJECT_TREE.txt and atlas/CODEBASE_ATLAS.md before requesting raw files",
                     "Do not rewrite untouched modules; preserve existing types and exported contracts",
-                    "Output surgical SEARCH/REPLACE blocks only; never rewrite full files"
+                    "Output surgical SEARCH/REPLACE blocks wrapped in ONE bash command targeting atlas/PATCH.md && code-atlas --apply atlas/PATCH.md"
                 ],
                 "ignore": ["legacy", "tmp"]
             });
@@ -821,7 +824,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.init_audit {
         let p = write_visual_audit_script(&out_dir)?;
         println!("Created visual audit script: {}", p.display());
-        println!("Run with: node .atlas/visual-audit.mjs <path-to-html-or-url>");
+        println!("Run with: node atlas/visual-audit.mjs <path-to-html-or-url>");
         return Ok(());
     }
 
@@ -892,6 +895,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ".venv",
         "venv",
         ".atlas",
+        "atlas",
         ".git",
     ]
     .iter()
@@ -1232,13 +1236,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut h = format!("# FRESH CHAT HANDOFF: {}\n\n", project_name);
         h.push_str("## STRICT AI OUTPUT PROTOCOL (FOLLOW EXACTLY)\n");
         h.push_str("- Cold-start rule: use the Project Folder Tree below first; never ask for full files when a line range (`--lines START:END`) is enough.\n");
-        h.push_str("- NEVER rewrite full files or output `cat << 'EOF'` scripts.\n");
-        h.push_str("- Reply ONLY with surgical patch blocks in this exact format for `code-atlas --apply .atlas/PATCH.md`:\n");
+        h.push_str("- NEVER rewrite full source files. Output ONLY surgical SEARCH/REPLACE blocks.\n");
+        h.push_str("- Wrap all patch blocks inside ONE ready-to-run bash command so the user pastes once in terminal to write `atlas/PATCH.md` and auto-apply:\n");
         h.push_str(&format!(
-            "{}text\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (include 2 unchanged lines for uniqueness)\n=======\nupdated lines\n>>>>>>> REPLACE\n{}\n",
+            "{}bash\nmkdir -p atlas && cat << 'ATLAS_PATCH_EOF' > atlas/PATCH.md\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (include 2 unchanged lines for uniqueness)\n=======\nupdated lines\n>>>>>>> REPLACE\nATLAS_PATCH_EOF\ncode-atlas --apply atlas/PATCH.md\n{}\n",
             FENCE, FENCE
         ));
-        h.push_str("- Leave SEARCH empty to create a new file. Full tool guide: `.atlas/AI_GUIDE.md`.\n\n");
+        h.push_str("- Leave SEARCH empty to create a new file. Full tool guide: `atlas/AI_GUIDE.md`.\n\n");
 
         if !cfg.rules.is_empty() {
             h.push_str("## LOCKED PROJECT RULES\n");
@@ -1267,7 +1271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(audit_txt) = fs::read_to_string(&audit_path) {
                 if !audit_txt.trim().is_empty() && audit_txt.len() <= 4096 {
                     h.push_str(&format!(
-                        "## LATEST VISUAL AUDIT REPORT (.atlas/audit-report.json)\n{}json\n{}\n{}\n\n",
+                        "## LATEST VISUAL AUDIT REPORT (atlas/audit-report.json)\n{}json\n{}\n{}\n\n",
                         FENCE,
                         audit_txt.trim(),
                         FENCE

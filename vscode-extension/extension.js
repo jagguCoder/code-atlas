@@ -63,7 +63,7 @@ function activate(context) {
     vscode.commands.registerCommand("codeAtlas.generate", () => {
       const root = getWorkspaceRoot();
       if (!root) return;
-      runAtlas(["--path", root, "--out", ".atlas"], root, ".atlas/CODEBASE_ATLAS.md", "Generating Atlas & Tree");
+      runAtlas(["--path", root, "--out", "atlas"], root, "atlas/CODEBASE_ATLAS.md", "Generating Atlas & Tree");
     })
   );
 
@@ -78,9 +78,9 @@ function activate(context) {
       }
       const rel = path.relative(root, editor.document.uri.fsPath).replace(/\\/g, "/");
       runAtlas(
-        ["--path", root, "--out", ".atlas", "--focus", rel],
+        ["--path", root, "--out", "atlas", "--focus", rel],
         root,
-        ".atlas/FOCUS_SLICE.md",
+        "atlas/FOCUS_SLICE.md",
         `Slicing ${rel}`
       );
     })
@@ -91,14 +91,14 @@ function activate(context) {
       const root = getWorkspaceRoot();
       if (!root) return;
       const editor = vscode.window.activeTextEditor;
-      const args = ["--path", root, "--out", ".atlas", "--handoff"];
+      const args = ["--path", root, "--out", "atlas", "--handoff"];
       if (editor) {
         const rel = path.relative(root, editor.document.uri.fsPath).replace(/\\/g, "/");
         if (!rel.startsWith("..")) {
           args.push("--focus", rel);
         }
       }
-      runAtlas(args, root, ".atlas/HANDOFF.md", "Building Fresh Chat Handoff");
+      runAtlas(args, root, "atlas/HANDOFF.md", "Building Fresh Chat Handoff");
     })
   );
 
@@ -116,7 +116,7 @@ function activate(context) {
         vscode.window.showErrorMessage("Code Atlas: File current workspace ke andar honi chahiye.");
         return;
       }
-      const args = ["--path", root, "--out", ".atlas", "--focus", rel, "--handoff"];
+      const args = ["--path", root, "--out", "atlas", "--focus", rel, "--handoff"];
       const sel = editor.selection;
       let label = `Building Handoff (${rel})`;
       if (sel && !sel.isEmpty) {
@@ -128,7 +128,7 @@ function activate(context) {
         args.push("--lines", `${startLine}:${endLine}`);
         label = `Low-Token Handoff (${rel} L${startLine}-${endLine})`;
       }
-      runAtlas(args, root, ".atlas/HANDOFF.md", label);
+      runAtlas(args, root, "atlas/HANDOFF.md", label);
     })
   );
 
@@ -136,7 +136,7 @@ function activate(context) {
     vscode.commands.registerCommand("codeAtlas.applyPatch", async () => {
       const root = getWorkspaceRoot();
       if (!root) return;
-      const patchFile = path.join(root, ".atlas", "PATCH.md");
+      const patchFile = path.join(root, "atlas", "PATCH.md");
       if (!fs.existsSync(patchFile)) {
         fs.mkdirSync(path.dirname(patchFile), { recursive: true });
         fs.writeFileSync(
@@ -146,12 +146,12 @@ function activate(context) {
         const doc = await vscode.workspace.openTextDocument(patchFile);
         await vscode.window.showTextDocument(doc, { preview: false });
         vscode.window.showInformationMessage(
-          "Created .atlas/PATCH.md — AI ka patch paste karke save karein, phir dobara Apply chalayein."
+          "Created atlas/PATCH.md — AI ka patch paste karke save karein, phir dobara Apply chalayein."
         );
         return;
       }
       runAtlas(
-        ["--path", root, "--out", ".atlas", "--apply", ".atlas/PATCH.md"],
+        ["--path", root, "--out", "atlas", "--apply", "atlas/PATCH.md"],
         root,
         null,
         "Applying AI Patch"
