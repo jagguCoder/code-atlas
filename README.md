@@ -1,19 +1,20 @@
 # Code Atlas
 
-Deterministic AST-based codebase mapper, dependency graph generator, surgical blast-radius slicer, and **AI Patch & Auto-Verify Bridge** built in Rust (`tree-sitter` + `petgraph`), paired with a lightweight VS Code extension.
+Deterministic AST-based codebase mapper, dependency graph generator, **surgical line-range slicer**, and **AI Patch & Auto-Verify Bridge** built in Rust (`tree-sitter` + `petgraph`), paired with a lightweight VS Code extension.
 
-Think of it as **Google Maps + X-Ray + Surgical Patcher for your codebase**—giving AI coding assistants (Gemini, Claude, ChatGPT) full architectural clarity while cutting token usage by 70–85%.
+Think of it as **Google Maps + X-Ray + Surgical Patcher for your codebase**—giving AI assistants full architectural clarity while cutting token usage by 75–90%.
+
+> **For AI Assistants:** Read [`AI_GUIDE.md`](./AI_GUIDE.md) (also auto-created inside `.atlas/AI_GUIDE.md` in every project).
 
 ---
 
-## Why Code Atlas? (The Problem It Solves)
+## What's New in v1.3.0
 
-1. **Full-File Rewrite Bloat:** AI rewrites 400-line files just to fix 10 lines—burning output tokens and slowing down chats.
-2. **Blind Edits:** Without knowing which downstream files import a module, AI breaks types and callers silently.
-3. **Heavy Manual Testing Loops:** Uploading 50–100 MB screen recordings blows through context and rate limits fast.
-4. **Zero Context in New Chats:** Starting a fresh chat normally means re-explaining architecture, git state, and build errors.
-
-**Code Atlas v1.2 solves all four** with `.atlas/CODEBASE_ATLAS.md`, `.atlas/FOCUS_SLICE.md`, `.atlas/HANDOFF.md`, atomic `--apply` patching, `--verify` build checks, and Playwright `--init-audit`.
+- **Cold-Start Folder Tree (`.atlas/PROJECT_TREE.txt`):** Ultra-compact ASCII directory tree with line counts so a new AI understands the full repo layout in ~30 lines.
+- **Line-Range Slicing (`--lines START:END`):** Slice only the exact lines you want to edit (e.g. `code-atlas --focus src/code.ts --lines 120:180 --handoff`) instead of dumping 500-line files.
+- **Auto `.atlas/AI_GUIDE.md`:** Automatically generated on `--init` and first run so every repo carries its own AI operating manual.
+- **VS Code Selected-Lines Handoff:** Highlight lines in VS Code -> run `Code Atlas: Fresh Chat Handoff (Selected Lines - Low Token)`.
+- **Leaner Default Atlas:** `--max-symbols` defaults to `12` to keep `CODEBASE_ATLAS.md` compact.
 
 ---
 
@@ -63,39 +64,27 @@ cargo install --git https://github.com/jagguCoder/code-atlas.git
 
 **macOS / Linux:**
 ```bash
-curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.2.0.vsix -o code-atlas.vsix
+curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.3.0.vsix -o code-atlas.vsix
 code --install-extension code-atlas.vsix
 rm code-atlas.vsix
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Invoke-WebRequest -Uri "https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.2.0.vsix" -OutFile "code-atlas.vsix"
+Invoke-WebRequest -Uri "https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.3.0.vsix" -OutFile "code-atlas.vsix"
 code --install-extension code-atlas.vsix
 Remove-Item code-atlas.vsix
 ```
 
 ---
 
-## Low-Token AI Workflow (Daily Loop)
+## Ultra Low-Token Daily Loop
 
-1. **One-Time Setup:** Run `code-atlas --init` and set `verify_cmd` in `.atlas.json` (e.g., `npm run build`).
-2. **Fresh Chat Handoff:** Run `code-atlas --focus src/App.tsx --handoff` and upload only `.atlas/HANDOFF.md` to a new AI chat.
-3. **Apply Patch + Auto-Verify:** Paste the AI reply into `.atlas/PATCH.md` and run `code-atlas --apply .atlas/PATCH.md`.
-4. **Visual Audit (No Heavy Videos):** Run `code-atlas --init-audit` then `node .atlas/visual-audit.mjs preview.html` to generate `.atlas/audit-report.json` + `.atlas/audit-screenshot.png`.
-
----
-
-## Patch Format (`--apply`)
-
-```text
-FILE: src/example.ts
-<<<<<<< SEARCH
-const oldValue = 1;
-=======
-const newValue = 2;
->>>>>>> REPLACE
-```
+1. **One-Time Setup:** `code-atlas --init` (creates `.atlas.json` + `.atlas/AI_GUIDE.md`).
+2. **Cold-Start / Full Overview:** `code-atlas` -> share `.atlas/PROJECT_TREE.txt` or `.atlas/CODEBASE_ATLAS.md`.
+3. **Surgical Edit (Low Token):** `code-atlas --focus src/code.ts --lines 120:180 --handoff` (or highlight lines in VS Code -> `Fresh Chat Handoff (Selected Lines - Low Token)`) -> upload only `.atlas/HANDOFF.md`.
+4. **Apply Patch + Auto-Verify:** Paste AI reply into `.atlas/PATCH.md` -> run `code-atlas --apply .atlas/PATCH.md`.
+5. **Visual Audit (No Videos):** `code-atlas --init-audit` then `node .atlas/visual-audit.mjs preview.html`.
 
 ---
 
@@ -106,16 +95,18 @@ const newValue = 2;
 | `-p, --path <DIR>` | Project root directory to scan | `.` |
 | `-o, --out <DIR>` | Output folder for generated files | `.atlas` |
 | `-f, --focus <FILE>` | Relative path of file for blast-radius slice | None |
+| `--lines <START:END>` | Slice only a specific line range of `--focus` | Full file |
 | `--handoff` | Generate `.atlas/HANDOFF.md` for a fresh AI chat | `false` |
 | `--apply <FILE>` | Atomically apply `SEARCH/REPLACE` blocks from patch file | None |
 | `--verify <CMD>` | Run build/test command & log failures to `.atlas/LAST_ERROR.txt` | `verify_cmd` in `.atlas.json` |
-| `--init` | Generate a starter `.atlas.json` config | `false` |
+| `--init` | Generate `.atlas.json` + `.atlas/AI_GUIDE.md` | `false` |
 | `--init-audit` | Generate `.atlas/visual-audit.mjs` Playwright visual auditor | `false` |
-| `--max-symbols <N>` | Max AST symbols listed per file | `25` |
+| `--max-symbols <N>` | Max AST symbols listed per file | `12` |
 
 ## VS Code Commands (`Cmd+Shift+P` / `Ctrl+Shift+P`)
 
-- `Code Atlas: Generate Full Atlas & Graph`
+- `Code Atlas: Generate Full Atlas & Tree`
 - `Code Atlas: Slice Active File (Blast Radius)`
 - `Code Atlas: Fresh Chat Handoff (Active File)`
+- `Code Atlas: Fresh Chat Handoff (Selected Lines - Low Token)`
 - `Code Atlas: Apply AI Patch (.atlas/PATCH.md)`

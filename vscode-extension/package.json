@@ -1,8 +1,8 @@
 {
   "name": "code-atlas-vscode",
   "displayName": "Code Atlas",
-  "description": "Deterministic AST Codebase Atlas, Surgical Slicer & AI Patch Bridge",
-  "version": "1.2.0",
+  "description": "Deterministic AST Codebase Atlas, Surgical Line Slicer & AI Patch Bridge",
+  "version": "1.3.0",
   "publisher": "jagguCoder",
   "engines": {
     "vscode": "^1.80.0"
@@ -16,7 +16,7 @@
     "commands": [
       {
         "command": "codeAtlas.generate",
-        "title": "Code Atlas: Generate Full Atlas & Graph"
+        "title": "Code Atlas: Generate Full Atlas & Tree"
       },
       {
         "command": "codeAtlas.focusActive",
@@ -25,6 +25,10 @@
       {
         "command": "codeAtlas.handoffActive",
         "title": "Code Atlas: Fresh Chat Handoff (Active File)"
+      },
+      {
+        "command": "codeAtlas.handoffSelection",
+        "title": "Code Atlas: Fresh Chat Handoff (Selected Lines - Low Token)"
       },
       {
         "command": "codeAtlas.applyPatch",

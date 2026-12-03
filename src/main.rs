@@ -4,11 +4,13 @@ use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 use petgraph::Direction;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tree_sitter::{Node, Parser as TsParser};
+
+const FENCE: &str = "\x60\x60\x60";
 
 #[derive(ClapParser, Debug)]
 #[command(
@@ -29,11 +31,15 @@ struct Cli {
     #[arg(short, long)]
     focus: Option<String>,
 
+    /// Optional line range for --focus (e.g. 120:180) to avoid dumping full large files
+    #[arg(long)]
+    lines: Option<String>,
+
     /// Maximum AST symbols per file in CODEBASE_ATLAS.md
-    #[arg(long, default_value_t = 25)]
+    #[arg(long, default_value_t = 12)]
     max_symbols: usize,
 
-    /// Create a starter .atlas.json config file in the project root
+    /// Create starter .atlas.json and .atlas/AI_GUIDE.md in the project
     #[arg(long)]
     init: bool,
 
@@ -95,6 +101,11 @@ struct PatchBlock {
     replace: String,
 }
 
+enum TreeEntry {
+    Dir(BTreeMap<String, TreeEntry>),
+    File(usize),
+}
+
 fn truncate(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -114,6 +125,133 @@ fn normalize_path(path: &Path) -> String {
     parts.join("/")
 }
 
+fn insert_tree(node: &mut BTreeMap<String, TreeEntry>, parts: &[&str], lines: usize) {
+    if parts.is_empty() {
+        return;
+    }
+    if parts.len() == 1 {
+        node.insert(parts[0].to_string(), TreeEntry::File(lines));
+        return;
+    }
+    let entry = node
+        .entry(parts[0].to_string())
+        .or_insert_with(|| TreeEntry::Dir(BTreeMap::new()));
+    if let TreeEntry::Dir(children) = entry {
+        insert_tree(children, &parts[1..], lines);
+    }
+}
+
+fn render_tree(node: &BTreeMap<String, TreeEntry>, prefix: &str, out: &mut String) {
+    let mut items: Vec<(&String, &TreeEntry)> = node.iter().collect();
+    items.sort_by(|a, b| {
+        let a_is_dir = matches!(a.1, TreeEntry::Dir(_));
+        let b_is_dir = matches!(b.1, TreeEntry::Dir(_));
+        b_is_dir.cmp(&a_is_dir).then_with(|| a.0.cmp(b.0))
+    });
+    let total = items.len();
+    for (idx, (name, entry)) in items.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let branch = if is_last { "└── " } else { "├── " };
+        let next_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
+        match entry {
+            TreeEntry::Dir(children) => {
+                out.push_str(&format!("{}{}{}/\n", prefix, branch, name));
+                render_tree(children, &next_prefix, out);
+            }
+            TreeEntry::File(lines) => {
+                out.push_str(&format!("{}{}{} ({}L)\n", prefix, branch, name, lines));
+            }
+        }
+    }
+}
+
+fn build_project_tree(project_name: &str, files: &[FileMeta]) -> String {
+    let mut root_map: BTreeMap<String, TreeEntry> = BTreeMap::new();
+    for f in files {
+        let parts: Vec<&str> = f.file.split('/').filter(|s| !s.is_empty()).collect();
+        insert_tree(&mut root_map, &parts, f.lines);
+    }
+    let mut out = format!("{}/\n", project_name);
+    render_tree(&root_map, "", &mut out);
+    out
+}
+
+fn parse_line_range(spec: &str) -> Result<(usize, usize), String> {
+    let sep = if spec.contains(':') { ':' } else { '-' };
+    let parts: Vec<&str> = spec.split(sep).collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "Invalid --lines format '{}'. Use START:END (e.g. --lines 120:180).",
+            spec
+        ));
+    }
+    let start: usize = parts[0]
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid start line in '{}'", spec))?;
+    let end: usize = parts[1]
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid end line in '{}'", spec))?;
+    if start == 0 || end < start {
+        return Err(format!(
+            "Invalid line range '{}': start must be >= 1 and end >= start.",
+            spec
+        ));
+    }
+    Ok((start, end))
+}
+
+fn write_ai_guide(out_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let guide_path = out_dir.join("AI_GUIDE.md");
+    let content = format!(
+        "# Code Atlas — AI Operating Manual\n\n\
+You are working inside a repository indexed by `code-atlas` (a deterministic Rust AST & dependency mapper).\n\
+Follow this protocol strictly to minimize token usage and prevent broken edits.\n\n\
+## 1. Cold-Start Protocol (If You Are New to This Project)\n\n\
+If this is a fresh chat and you know nothing about the repo yet, DO NOT ask for raw source files blindly.\n\
+1. **Inspect Folder & File Tree First:** Read `.atlas/PROJECT_TREE.txt` and `.atlas.json` (locked rules + `verify_cmd`).\n\
+2. **Read the Architectural Map:** Read `.atlas/CODEBASE_ATLAS.md` for AST symbols, hub files, and dependency links.\n\
+3. **Slice Only What You Need:** Read `.atlas/FOCUS_SLICE.md` or `.atlas/HANDOFF.md`. For files >250 lines, request only the needed line range (`code-atlas --focus <file> --lines START:END --handoff`).\n\
+4. **Check Blast Radius:** Inspect Direct Callers & Transitive Blast Radius before changing any exported type or signature.\n\n\
+## 2. Exact `.atlas/` Directory Structure\n\n\
+{f}text\n\
+<project-root>/\n\
+├── .atlas.json                  # Config: project, verify_cmd, locked rules, custom ignores\n\
+└── .atlas/\n\
+    ├── AI_GUIDE.md              # This operating manual\n\
+    ├── PROJECT_TREE.txt         # Ultra-compact folder/file tree with line counts\n\
+    ├── CODEBASE_ATLAS.md        # Module map, AST symbols, hubs, cycles, recent git log\n\
+    ├── DEPENDENCY_GRAPH.json    # Machine-readable nodes, imports, edges, cycles\n\
+    ├── DEPENDENCY_GRAPH.mmd     # Mermaid flowchart of internal dependencies\n\
+    ├── FOCUS_SLICE.md           # Target file (or --lines slice) + contracts + blast radius\n\
+    ├── HANDOFF.md               # Fresh-chat bundle (protocol + rules + errors + tree + slice)\n\
+    ├── PATCH.md                 # AI SEARCH/REPLACE blocks input for --apply\n\
+    ├── LAST_ERROR.txt           # Last 60 lines of failed --verify command\n\
+    ├── visual-audit.mjs         # Playwright layout audit script (--init-audit)\n\
+    ├── audit-report.json        # Overflow & broken-image metrics JSON\n\
+    └── audit-screenshot.png     # Single lightweight full-page PNG\n\
+{f}\n\n\
+## 3. Mandatory Output Format (Surgical Patches Only)\n\n\
+- NEVER rewrite full files or output `cat << 'EOF'` scripts.\n\
+- ALWAYS output edits in this exact format for `code-atlas --apply .atlas/PATCH.md`:\n\n\
+{f}text\n\
+FILE: src/example.ts\n\
+<<<<<<< SEARCH\n\
+exact existing lines (include 2 unchanged lines for uniqueness)\n\
+=======\n\
+updated lines\n\
+>>>>>>> REPLACE\n\
+{f}\n\n\
+- Relative paths only. Each SEARCH block must match exactly once (atomic apply).\n\
+- Leave SEARCH empty to create a brand-new file.\n\
+- Keep explanations short (2-4 bullets); rely on `.atlas/LAST_ERROR.txt` and `.atlas/audit-report.json` instead of full logs or videos.\n",
+        f = FENCE
+    );
+    fs::write(&guide_path, content)?;
+    Ok(guide_path)
+}
+
 fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
     let normalized = raw.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.lines().collect();
@@ -126,7 +264,7 @@ fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
         if let Some(rest) = trimmed.strip_prefix("FILE:") {
             let f = rest
                 .trim()
-                .trim_matches('`')
+                .trim_matches('\x60')
                 .replace('\\', "/")
                 .trim_start_matches("./")
                 .to_string();
@@ -650,6 +788,12 @@ fn transitive_callers(graph: &DiGraph<String, ()>, start: NodeIndex) -> Vec<Stri
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let root = fs::canonicalize(&cli.path)?;
+    let out_dir = if cli.out.is_absolute() {
+        cli.out.clone()
+    } else {
+        root.join(&cli.out)
+    };
+    fs::create_dir_all(&out_dir)?;
 
     if cli.init {
         let cfg_file = root.join(".atlas.json");
@@ -660,8 +804,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "project": root.file_name().and_then(|n| n.to_str()).unwrap_or("my-project"),
                 "verify_cmd": "npm run build",
                 "rules": [
-                    "Do not rewrite untouched modules",
-                    "Preserve existing types and exported contracts",
+                    "Read .atlas/PROJECT_TREE.txt and .atlas/CODEBASE_ATLAS.md before requesting raw files",
+                    "Do not rewrite untouched modules; preserve existing types and exported contracts",
                     "Output surgical SEARCH/REPLACE blocks only; never rewrite full files"
                 ],
                 "ignore": ["legacy", "tmp"]
@@ -669,15 +813,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fs::write(&cfg_file, serde_json::to_string_pretty(&starter)?)?;
             println!("Created starter config: {}", cfg_file.display());
         }
+        let guide = write_ai_guide(&out_dir)?;
+        println!("Created AI Operating Manual: {}", guide.display());
         return Ok(());
     }
-
-    let out_dir = if cli.out.is_absolute() {
-        cli.out.clone()
-    } else {
-        root.join(&cli.out)
-    };
-    fs::create_dir_all(&out_dir)?;
 
     if cli.init_audit {
         let p = write_visual_audit_script(&out_dir)?;
@@ -729,6 +868,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+    }
+
+    if !out_dir.join("AI_GUIDE.md").exists() {
+        let _ = write_ai_guide(&out_dir);
     }
 
     let project_name = cfg.project.clone().unwrap_or_else(|| {
@@ -828,6 +971,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let meta_map: HashMap<String, &FileMeta> =
         files.iter().map(|f| (f.file.clone(), f)).collect();
 
+    let project_tree = build_project_tree(&project_name, &files);
+    fs::write(out_dir.join("PROJECT_TREE.txt"), &project_tree)?;
+
     let mut graph = DiGraph::<String, ()>::new();
     let mut idx_map: HashMap<String, NodeIndex> = HashMap::new();
     for f in &files {
@@ -916,9 +1062,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         md.push('\n');
     }
 
-    md.push_str("## Recent Git Activity\n```text\n");
-    md.push_str(&run_git(&root, &["log", "-n", "5", "--oneline"]));
-    md.push_str("\n```\n\n");
+    md.push_str(&format!(
+        "## Project Folder Tree\n{}text\n{}{}\n\n",
+        FENCE,
+        project_tree.trim_end(),
+        format!("\n{}", FENCE)
+    ));
+
+    md.push_str(&format!(
+        "## Recent Git Activity\n{}text\n{}\n{}\n\n",
+        FENCE,
+        run_git(&root, &["log", "-n", "5", "--oneline"]),
+        FENCE
+    ));
 
     if !hubs.is_empty() {
         md.push_str("## Core Hub Files (High Impact - Edit Carefully)\n");
@@ -994,6 +1150,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_string();
         if let Some(&target_idx) = idx_map.get(&focus_rel) {
             let full_code = fs::read_to_string(root.join(&focus_rel)).unwrap_or_default();
+            let all_lines: Vec<&str> = full_code.lines().collect();
+            let total_lines = all_lines.len();
+
+            let (code_heading, code_body) = if let Some(spec) = &cli.lines {
+                match parse_line_range(spec) {
+                    Ok((start, end)) => {
+                        if total_lines == 0 {
+                            ("1. TARGET FILE SLICE (empty file)".to_string(), String::new())
+                        } else {
+                            let s = start.min(total_lines);
+                            let e = end.min(total_lines);
+                            (
+                                format!("1. TARGET FILE SLICE (Lines {}-{} of {})", s, e, total_lines),
+                                all_lines[s - 1..e].join("\n"),
+                            )
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("{}", err);
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                (
+                    format!("1. TARGET FILE FULL CODE ({} lines)", total_lines),
+                    full_code,
+                )
+            };
+
             let direct_deps: Vec<String> = graph
                 .neighbors_directed(target_idx, Direction::Outgoing)
                 .map(|n| graph[n].clone())
@@ -1009,14 +1194,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 focus_rel, project_name
             );
             slice.push_str(&format!(
-                "## 1. TARGET FILE FULL CODE\n```{}\n{}\n```\n\n",
-                meta_map[&focus_rel].lang, full_code
+                "## {}\n{}{}\n{}\n{}\n\n",
+                code_heading, FENCE, meta_map[&focus_rel].lang, code_body, FENCE
             ));
             slice.push_str("## 2. UPSTREAM DEPENDENCIES (Contracts Only)\n");
             for d in &direct_deps {
                 slice.push_str(&format!("### `{}`\n", d));
                 if let Some(m) = meta_map.get(d) {
-                    for sym in &m.symbols {
+                    for sym in m.symbols.iter().take(cli.max_symbols) {
                         slice.push_str(&format!("- `{}`\n", sym));
                     }
                 }
@@ -1046,10 +1231,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.handoff {
         let mut h = format!("# FRESH CHAT HANDOFF: {}\n\n", project_name);
         h.push_str("## STRICT AI OUTPUT PROTOCOL (FOLLOW EXACTLY)\n");
+        h.push_str("- Cold-start rule: use the Project Folder Tree below first; never ask for full files when a line range (`--lines START:END`) is enough.\n");
         h.push_str("- NEVER rewrite full files or output `cat << 'EOF'` scripts.\n");
-        h.push_str("- Reply ONLY with surgical patch blocks in this exact format so `code-atlas --apply .atlas/PATCH.md` can apply them automatically:\n");
-        h.push_str("```text\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (include 2 unchanged lines for uniqueness)\n=======\nupdated lines\n>>>>>>> REPLACE\n```\n");
-        h.push_str("- To create a new file, leave the SEARCH section empty.\n\n");
+        h.push_str("- Reply ONLY with surgical patch blocks in this exact format for `code-atlas --apply .atlas/PATCH.md`:\n");
+        h.push_str(&format!(
+            "{}text\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (include 2 unchanged lines for uniqueness)\n=======\nupdated lines\n>>>>>>> REPLACE\n{}\n",
+            FENCE, FENCE
+        ));
+        h.push_str("- Leave SEARCH empty to create a new file. Full tool guide: `.atlas/AI_GUIDE.md`.\n\n");
 
         if !cfg.rules.is_empty() {
             h.push_str("## LOCKED PROJECT RULES\n");
@@ -1063,9 +1252,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if err_path.exists() {
             if let Ok(err_txt) = fs::read_to_string(&err_path) {
                 if !err_txt.trim().is_empty() {
-                    h.push_str("## LAST BUILD / TEST ERROR\n```text\n");
-                    h.push_str(err_txt.trim());
-                    h.push_str("\n```\n\n");
+                    h.push_str(&format!(
+                        "## LAST BUILD / TEST ERROR\n{}text\n{}\n{}\n\n",
+                        FENCE,
+                        err_txt.trim(),
+                        FENCE
+                    ));
                 }
             }
         }
@@ -1074,28 +1266,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if audit_path.exists() {
             if let Ok(audit_txt) = fs::read_to_string(&audit_path) {
                 if !audit_txt.trim().is_empty() && audit_txt.len() <= 4096 {
-                    h.push_str("## LATEST VISUAL AUDIT REPORT (.atlas/audit-report.json)\n```json\n");
-                    h.push_str(audit_txt.trim());
-                    h.push_str("\n```\n\n");
+                    h.push_str(&format!(
+                        "## LATEST VISUAL AUDIT REPORT (.atlas/audit-report.json)\n{}json\n{}\n{}\n\n",
+                        FENCE,
+                        audit_txt.trim(),
+                        FENCE
+                    ));
                 }
             }
         }
 
-        h.push_str("## WORKING TREE STATUS\n```text\n");
-        h.push_str(&run_git(&root, &["status", "-s"]));
-        h.push_str("\n---\n");
-        h.push_str(&run_git(&root, &["diff", "--stat"]));
-        h.push_str("\n```\n\n");
+        h.push_str(&format!(
+            "## WORKING TREE STATUS\n{}text\n{}\n---\n{}\n{}\n\n",
+            FENCE,
+            run_git(&root, &["status", "-s"]),
+            run_git(&root, &["diff", "--stat"]),
+            FENCE
+        ));
 
         h.push_str(&format!(
-            "## COMPACT REPO MAP ({} files, {} links)\n",
+            "## COMPACT PROJECT TREE ({} files, {} links)\n{}text\n{}\n{}\n\n",
             files.len(),
-            json_out.total_edges
+            json_out.total_edges,
+            FENCE,
+            project_tree.trim_end(),
+            FENCE
         ));
-        for f in &files {
-            h.push_str(&format!("- `{}` ({} lines, {})\n", f.file, f.lines, f.lang));
-        }
-        h.push('\n');
 
         if let Some(slice) = focus_slice_content {
             h.push_str("---\n\n");
@@ -1110,7 +1306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!(
-        "Code Atlas v1.2 complete: {} files, {} links -> {}",
+        "Code Atlas v1.3 complete: {} files, {} links -> {}",
         files.len(),
         json_out.total_edges,
         out_dir.display()

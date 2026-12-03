@@ -63,7 +63,7 @@ function activate(context) {
     vscode.commands.registerCommand("codeAtlas.generate", () => {
       const root = getWorkspaceRoot();
       if (!root) return;
-      runAtlas(["--path", root, "--out", ".atlas"], root, ".atlas/CODEBASE_ATLAS.md", "Generating Atlas");
+      runAtlas(["--path", root, "--out", ".atlas"], root, ".atlas/CODEBASE_ATLAS.md", "Generating Atlas & Tree");
     })
   );
 
@@ -99,6 +99,36 @@ function activate(context) {
         }
       }
       runAtlas(args, root, ".atlas/HANDOFF.md", "Building Fresh Chat Handoff");
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("codeAtlas.handoffSelection", () => {
+      const root = getWorkspaceRoot();
+      if (!root) return;
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) {
+        vscode.window.showErrorMessage("Code Atlas: Pehle koi file open karein.");
+        return;
+      }
+      const rel = path.relative(root, editor.document.uri.fsPath).replace(/\\/g, "/");
+      if (rel.startsWith("..")) {
+        vscode.window.showErrorMessage("Code Atlas: File current workspace ke andar honi chahiye.");
+        return;
+      }
+      const args = ["--path", root, "--out", ".atlas", "--focus", rel, "--handoff"];
+      const sel = editor.selection;
+      let label = `Building Handoff (${rel})`;
+      if (sel && !sel.isEmpty) {
+        const startLine = sel.start.line + 1;
+        const endLine =
+          sel.end.character === 0 && sel.end.line > sel.start.line
+            ? sel.end.line
+            : sel.end.line + 1;
+        args.push("--lines", `${startLine}:${endLine}`);
+        label = `Low-Token Handoff (${rel} L${startLine}-${endLine})`;
+      }
+      runAtlas(args, root, ".atlas/HANDOFF.md", label);
     })
   );
 
