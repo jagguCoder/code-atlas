@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tree_sitter::{Node, Parser as TsParser};
 
 const FENCE: &str = "\x60\x60\x60";
@@ -16,7 +17,7 @@ const FENCE: &str = "\x60\x60\x60";
 #[command(
     name = "code-atlas",
     version,
-    about = "Deterministic AST Codebase Atlas, Surgical Slicer & AI Patch Bridge"
+    about = "Deterministic AST Codebase Atlas, Multi-File Slicer, AI Patch Bridge & Token Meter"
 )]
 struct Cli {
     /// Project root directory to scan
@@ -27,17 +28,25 @@ struct Cli {
     #[arg(short, long, default_value = "atlas")]
     out: PathBuf,
 
-    /// Relative file path to build a surgical blast-radius slice
-    #[arg(short, long)]
-    focus: Option<String>,
+    /// Comma-separated file paths with optional inline line ranges (e.g. src/a.ts:10-60,src/b.ts)
+    #[arg(short, long, value_delimiter = ',')]
+    focus: Vec<String>,
 
-    /// Optional line range for --focus (e.g. 120:180) to avoid dumping full large files
+    /// Fallback line range for a single --focus file (e.g. 120:180)
     #[arg(long)]
     lines: Option<String>,
+
+    /// Auto-focus all currently modified git files
+    #[arg(long)]
+    diff_focus: bool,
 
     /// Maximum AST symbols per file in CODEBASE_ATLAS.md
     #[arg(long, default_value_t = 12)]
     max_symbols: usize,
+
+    /// Token warning threshold for FOCUS_SLICE.md / HANDOFF.md
+    #[arg(long, default_value_t = 4000)]
+    budget: usize,
 
     /// Create starter .atlas.json and atlas/AI_GUIDE.md in the project
     #[arg(long)]
@@ -58,6 +67,14 @@ struct Cli {
     /// Run a build/test command and save compact failure logs to atlas/LAST_ERROR.txt
     #[arg(long)]
     verify: Option<String>,
+
+    /// Show cumulative token usage and savings report from atlas/TOKEN_STATS.json
+    #[arg(long)]
+    stats: bool,
+
+    /// Reset cumulative token statistics in atlas/TOKEN_STATS.json
+    #[arg(long)]
+    reset_stats: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -75,6 +92,7 @@ struct FileMeta {
     file: String,
     lang: String,
     lines: usize,
+    tokens: usize,
     raw_imports: Vec<String>,
     symbols: Vec<String>,
 }
@@ -90,9 +108,30 @@ struct GraphJson {
     project: String,
     total_files: usize,
     total_edges: usize,
+    total_repo_tokens: usize,
     circular_dependencies: Vec<Vec<String>>,
     nodes: Vec<FileMeta>,
     edges: Vec<EdgeInfo>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct TokenRun {
+    timestamp_sec: u64,
+    mode: String,
+    artifact: String,
+    tokens_used: usize,
+    baseline_tokens: usize,
+    tokens_saved: usize,
+    saved_pct: f64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct TokenStats {
+    total_runs: usize,
+    total_tokens_used: usize,
+    total_baseline_tokens: usize,
+    total_tokens_saved: usize,
+    recent_runs: Vec<TokenRun>,
 }
 
 struct PatchBlock {
@@ -103,11 +142,176 @@ struct PatchBlock {
 
 enum TreeEntry {
     Dir(BTreeMap<String, TreeEntry>),
-    File(usize),
+    File(usize, usize),
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+fn format_num(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    let len = s.len();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_compact_tokens(t: usize) -> String {
+    if t >= 1000 {
+        format!("{:.1}kt", t as f64 / 1000.0)
+    } else {
+        format!("{}t", t)
+    }
+}
+
+fn saved_pct(used: usize, baseline: usize) -> f64 {
+    if baseline == 0 {
+        return 0.0;
+    }
+    let saved = baseline.saturating_sub(used);
+    (saved as f64 / baseline as f64) * 100.0
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens: usize = 0;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            let start = i;
+            while i < chars.len() && chars[i] == '\n' {
+                i += 1;
+            }
+            if i - start > 1 {
+                tokens += (i - start) - 1;
+            }
+        } else if c.is_whitespace() {
+            let start = i;
+            while i < chars.len() && chars[i].is_whitespace() && chars[i] != '\n' {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 4 {
+                tokens += run / 4;
+            }
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let len = i - start;
+            if len <= 6 {
+                tokens += 1;
+            } else {
+                tokens += (len + 3) / 4;
+            }
+        } else {
+            let start = i;
+            while i < chars.len()
+                && !chars[i].is_whitespace()
+                && !chars[i].is_alphanumeric()
+                && chars[i] != '_'
+                && (i - start) < 2
+            {
+                i += 1;
+            }
+            tokens += 1;
+        }
+    }
+    tokens.max(1)
+}
+
+fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_token_stats(out_dir: &Path) -> TokenStats {
+    let p = out_dir.join("TOKEN_STATS.json");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        serde_json::from_str(&raw).unwrap_or_default()
+    } else {
+        TokenStats::default()
+    }
+}
+
+fn record_token_run(
+    out_dir: &Path,
+    mode: &str,
+    artifact: &str,
+    tokens_used: usize,
+    baseline_tokens: usize,
+) -> TokenStats {
+    let mut stats = load_token_stats(out_dir);
+    let tokens_saved = baseline_tokens.saturating_sub(tokens_used);
+    let pct = saved_pct(tokens_used, baseline_tokens);
+
+    stats.total_runs += 1;
+    stats.total_tokens_used += tokens_used;
+    stats.total_baseline_tokens += baseline_tokens;
+    stats.total_tokens_saved += tokens_saved;
+    stats.recent_runs.push(TokenRun {
+        timestamp_sec: now_unix_sec(),
+        mode: mode.to_string(),
+        artifact: artifact.to_string(),
+        tokens_used,
+        baseline_tokens,
+        tokens_saved,
+        saved_pct: (pct * 10.0).round() / 10.0,
+    });
+    if stats.recent_runs.len() > 30 {
+        let drop_n = stats.recent_runs.len() - 30;
+        stats.recent_runs.drain(0..drop_n);
+    }
+
+    if let Ok(json) = serde_json::to_string_pretty(&stats) {
+        let _ = fs::write(out_dir.join("TOKEN_STATS.json"), json);
+    }
+    stats
+}
+
+fn print_cumulative_stats(out_dir: &Path) {
+    let stats = load_token_stats(out_dir);
+    if stats.total_runs == 0 {
+        println!("No token telemetry recorded yet. Run `code-atlas` or `code-atlas --focus ...` first.");
+        return;
+    }
+    let avg = stats.total_tokens_used / stats.total_runs.max(1);
+    let pct = saved_pct(stats.total_tokens_used, stats.total_baseline_tokens);
+    println!("=== Code Atlas Token Telemetry ({} runs) ===", stats.total_runs);
+    println!("  Total tokens used:    ~{}", format_num(stats.total_tokens_used));
+    println!("  Total baseline size:  ~{}", format_num(stats.total_baseline_tokens));
+    println!(
+        "  Total tokens saved:   ~{} ({:.1}%)",
+        format_num(stats.total_tokens_saved),
+        pct
+    );
+    println!("  Avg tokens per run:   ~{}", format_num(avg));
+    println!("\nRecent runs (latest 8):");
+    let start = stats.recent_runs.len().saturating_sub(8);
+    for r in &stats.recent_runs[start..] {
+        println!(
+            "  [{:<7}] {:<24} ~{:>6} tok (baseline ~{:>7} | saved {:.1}%)",
+            r.mode,
+            r.artifact,
+            format_num(r.tokens_used),
+            format_num(r.baseline_tokens),
+            r.saved_pct
+        );
+    }
 }
 
 fn normalize_path(path: &Path) -> String {
@@ -125,19 +329,19 @@ fn normalize_path(path: &Path) -> String {
     parts.join("/")
 }
 
-fn insert_tree(node: &mut BTreeMap<String, TreeEntry>, parts: &[&str], lines: usize) {
+fn insert_tree(node: &mut BTreeMap<String, TreeEntry>, parts: &[&str], lines: usize, tokens: usize) {
     if parts.is_empty() {
         return;
     }
     if parts.len() == 1 {
-        node.insert(parts[0].to_string(), TreeEntry::File(lines));
+        node.insert(parts[0].to_string(), TreeEntry::File(lines, tokens));
         return;
     }
     let entry = node
         .entry(parts[0].to_string())
         .or_insert_with(|| TreeEntry::Dir(BTreeMap::new()));
     if let TreeEntry::Dir(children) = entry {
-        insert_tree(children, &parts[1..], lines);
+        insert_tree(children, &parts[1..], lines, tokens);
     }
 }
 
@@ -158,20 +362,32 @@ fn render_tree(node: &BTreeMap<String, TreeEntry>, prefix: &str, out: &mut Strin
                 out.push_str(&format!("{}{}{}/\n", prefix, branch, name));
                 render_tree(children, &next_prefix, out);
             }
-            TreeEntry::File(lines) => {
-                out.push_str(&format!("{}{}{} ({}L)\n", prefix, branch, name, lines));
+            TreeEntry::File(lines, tokens) => {
+                out.push_str(&format!(
+                    "{}{}{} ({}L, ~{})\n",
+                    prefix,
+                    branch,
+                    name,
+                    lines,
+                    format_compact_tokens(*tokens)
+                ));
             }
         }
     }
 }
 
-fn build_project_tree(project_name: &str, files: &[FileMeta]) -> String {
+fn build_project_tree(project_name: &str, files: &[FileMeta], total_tokens: usize) -> String {
     let mut root_map: BTreeMap<String, TreeEntry> = BTreeMap::new();
     for f in files {
         let parts: Vec<&str> = f.file.split('/').filter(|s| !s.is_empty()).collect();
-        insert_tree(&mut root_map, &parts, f.lines);
+        insert_tree(&mut root_map, &parts, f.lines, f.tokens);
     }
-    let mut out = format!("{}/\n", project_name);
+    let mut out = format!(
+        "{}/ ({} files, ~{} total)\n",
+        project_name,
+        files.len(),
+        format_compact_tokens(total_tokens)
+    );
     render_tree(&root_map, "", &mut out);
     out
 }
@@ -181,7 +397,7 @@ fn parse_line_range(spec: &str) -> Result<(usize, usize), String> {
     let parts: Vec<&str> = spec.split(sep).collect();
     if parts.len() != 2 {
         return Err(format!(
-            "Invalid --lines format '{}'. Use START:END (e.g. --lines 120:180).",
+            "Invalid line range '{}'. Use START-END or START:END (e.g. 120-180).",
             spec
         ));
     }
@@ -200,6 +416,68 @@ fn parse_line_range(spec: &str) -> Result<(usize, usize), String> {
         ));
     }
     Ok((start, end))
+}
+
+fn parse_focus_spec(
+    raw: &str,
+    fallback_lines: Option<&str>,
+) -> Result<(String, Option<(usize, usize)>), String> {
+    let cleaned = raw.trim().replace('\\', "/");
+    let cleaned = cleaned.trim_start_matches("./");
+    let colon_parts: Vec<&str> = cleaned.split(':').collect();
+
+    if colon_parts.len() == 3
+        && !colon_parts[1].trim().is_empty()
+        && !colon_parts[2].trim().is_empty()
+        && colon_parts[1].trim().chars().all(|c| c.is_ascii_digit())
+        && colon_parts[2].trim().chars().all(|c| c.is_ascii_digit())
+    {
+        let range = parse_line_range(&format!("{}:{}", colon_parts[1], colon_parts[2]))?;
+        return Ok((colon_parts[0].to_string(), Some(range)));
+    }
+
+    if colon_parts.len() == 2 && colon_parts[1].contains('-') {
+        if let Ok(range) = parse_line_range(colon_parts[1]) {
+            return Ok((colon_parts[0].to_string(), Some(range)));
+        }
+    }
+
+    let range = match fallback_lines {
+        Some(spec) => Some(parse_line_range(spec)?),
+        None => None,
+    };
+    Ok((cleaned.to_string(), range))
+}
+
+fn get_git_changed_files(root: &Path) -> Vec<String> {
+    let Ok(output) = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let path_part = line[3..].trim();
+        let rel = if let Some((_, new_path)) = path_part.split_once(" -> ") {
+            new_path.trim()
+        } else {
+            path_part
+        };
+        let norm = rel.trim_matches('"').replace('\\', "/");
+        if !norm.is_empty() {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 fn write_ai_guide(out_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -290,7 +568,10 @@ fn is_safe_relative_path(rel: &str) -> bool {
     true
 }
 
-fn apply_patch_file(root: &Path, patch_path: &Path) -> Result<(usize, usize), String> {
+fn apply_patch_file(
+    root: &Path,
+    patch_path: &Path,
+) -> Result<(usize, usize, usize, usize), String> {
     let resolved = if patch_path.is_absolute() {
         patch_path.to_path_buf()
     } else {
@@ -354,16 +635,19 @@ fn apply_patch_file(root: &Path, patch_path: &Path) -> Result<(usize, usize), St
 
     let mut touched: Vec<String> = staged.keys().cloned().collect();
     touched.sort();
+    let mut full_rewrite_tokens: usize = 0;
     for rel in &touched {
         let target = root.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        full_rewrite_tokens += estimate_tokens(&staged[rel]);
         fs::write(&target, &staged[rel]).map_err(|e| e.to_string())?;
         println!("Patched: {}", rel);
     }
 
-    Ok((touched.len(), blocks.len()))
+    let patch_tokens = estimate_tokens(&raw);
+    Ok((touched.len(), blocks.len(), patch_tokens, full_rewrite_tokens))
 }
 
 fn run_verify_cmd(
@@ -409,7 +693,8 @@ fn run_verify_cmd(
         );
         fs::write(&err_log, &report)?;
         eprintln!(
-            "Verify FAILED (saved compact log to {}):\n{}",
+            "Verify FAILED (saved ~{} tok log to {}):\n{}",
+            format_num(estimate_tokens(&report)),
             err_log.display(),
             trimmed
         );
@@ -587,7 +872,7 @@ fn walk_ast(
                 }
             }
         } else if matches!(kind, "function_definition" | "class_definition") {
-            symbols.push(format!("L{}: {}", line_no, truncate(first_line, 160)));
+            symbols.push(format!("L{}: {}", line_no, truncate(first_line, 110)));
         }
     } else {
         if kind == "import_statement" || kind == "export_statement" {
@@ -616,11 +901,11 @@ fn walk_ast(
                 | "interface_declaration"
                 | "type_alias_declaration"
         ) {
-            symbols.push(format!("L{}: {}", line_no, truncate(first_line, 160)));
+            symbols.push(format!("L{}: {}", line_no, truncate(first_line, 110)));
         } else if kind == "lexical_declaration"
             && node.parent().map(|p| p.kind()) == Some("export_statement")
         {
-            symbols.push(format!("L{}: export {}", line_no, truncate(first_line, 155)));
+            symbols.push(format!("L{}: export {}", line_no, truncate(first_line, 105)));
         } else if kind == "variable_declarator"
             && first_line.contains("=>")
             && node
@@ -629,7 +914,7 @@ fn walk_ast(
                 .map(|gp| gp.kind())
                 != Some("export_statement")
         {
-            symbols.push(format!("L{}: const {}", line_no, truncate(first_line, 155)));
+            symbols.push(format!("L{}: const {}", line_no, truncate(first_line, 105)));
         }
     }
 
@@ -751,6 +1036,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     fs::create_dir_all(&out_dir)?;
 
+    if cli.reset_stats {
+        let p = out_dir.join("TOKEN_STATS.json");
+        if p.exists() {
+            fs::remove_file(&p)?;
+        }
+        println!("Reset token stats: {}", p.display());
+        return Ok(());
+    }
+
+    if cli.stats {
+        print_cumulative_stats(&out_dir);
+        return Ok(());
+    }
+
     if cli.init {
         let cfg_file = root.join(".atlas.json");
         if cfg_file.exists() {
@@ -789,12 +1088,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut verify_failed = false;
+    let has_focus = !cli.focus.is_empty() || cli.diff_focus;
+
     if let Some(patch_path) = &cli.apply {
         match apply_patch_file(&root, patch_path) {
-            Ok((file_count, block_count)) => {
+            Ok((file_count, block_count, patch_tok, full_tok)) => {
                 println!(
                     "Applied {} surgical patch block(s) across {} file(s).",
                     block_count, file_count
+                );
+                let saved = full_tok.saturating_sub(patch_tok);
+                let pct = saved_pct(patch_tok, full_tok);
+                let stats = record_token_run(
+                    &out_dir,
+                    "apply",
+                    &patch_path.to_string_lossy(),
+                    patch_tok,
+                    full_tok,
+                );
+                println!("=== Token Receipt (--apply) ===");
+                println!("  Patch output:       ~{} tokens", format_num(patch_tok));
+                println!("  Full-file rewrite:  ~{} tokens (avoided)", format_num(full_tok));
+                println!(
+                    "  Output saved:       ~{} tokens ({:.1}%)",
+                    format_num(saved),
+                    pct
+                );
+                println!(
+                    "  Cumulative ({} runs): ~{} used | ~{} saved ({:.1}%)",
+                    stats.total_runs,
+                    format_num(stats.total_tokens_used),
+                    format_num(stats.total_tokens_saved),
+                    saved_pct(stats.total_tokens_used, stats.total_baseline_tokens)
                 );
             }
             Err(err) => {
@@ -808,7 +1133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 verify_failed = true;
             }
         }
-        if !cli.handoff && cli.focus.is_none() {
+        if !cli.handoff && !has_focus {
             if verify_failed {
                 std::process::exit(1);
             }
@@ -818,7 +1143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !run_verify_cmd(&root, &out_dir, cmd)? {
             verify_failed = true;
         }
-        if !cli.handoff && cli.focus.is_none() {
+        if !cli.handoff && !has_focus {
             if verify_failed {
                 std::process::exit(1);
             }
@@ -918,17 +1243,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             file: rel,
             lang,
             lines: content.lines().count(),
+            tokens: estimate_tokens(&content),
             raw_imports: imports,
             symbols,
         });
     }
 
     files.sort_by(|a, b| a.file.cmp(&b.file));
+    let total_repo_tokens: usize = files.iter().map(|f| f.tokens).sum();
     let all_files_set: HashSet<String> = files.iter().map(|f| f.file.clone()).collect();
     let meta_map: HashMap<String, &FileMeta> =
         files.iter().map(|f| (f.file.clone(), f)).collect();
 
-    let project_tree = build_project_tree(&project_name, &files);
+    let project_tree = build_project_tree(&project_name, &files, total_repo_tokens);
+    let tree_tokens = estimate_tokens(&project_tree);
     fs::write(out_dir.join("PROJECT_TREE.txt"), &project_tree)?;
 
     let mut graph = DiGraph::<String, ()>::new();
@@ -995,6 +1323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         project: project_name.clone(),
         total_files: files.len(),
         total_edges: edges_out.len(),
+        total_repo_tokens,
         circular_dependencies: cycles.clone(),
         nodes: files.clone(),
         edges: edges_out,
@@ -1004,52 +1333,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string_pretty(&json_out)?,
     )?;
 
-    let mut md = format!(
-        "# CODEBASE ATLAS: {}\nFiles Indexed: {} | Internal Dependency Links: {}\n\n",
-        project_name,
-        files.len(),
-        json_out.total_edges
-    );
-
+    // Build lean CODEBASE_ATLAS.md
+    let mut md_body = String::new();
     if !cfg.rules.is_empty() {
-        md.push_str("## Locked Project Rules (.atlas.json)\n");
+        md_body.push_str("## Locked Rules (.atlas.json)\n");
         for r in &cfg.rules {
-            md.push_str(&format!("- {}\n", r));
+            md_body.push_str(&format!("- {}\n", r));
         }
-        md.push('\n');
+        md_body.push('\n');
     }
 
-    md.push_str(&format!(
-        "## Project Folder Tree\n{}text\n{}{}\n\n",
+    md_body.push_str(&format!(
+        "## Project Tree\n{}text\n{}\n{}\n\n",
         FENCE,
         project_tree.trim_end(),
-        format!("\n{}", FENCE)
-    ));
-
-    md.push_str(&format!(
-        "## Recent Git Activity\n{}text\n{}\n{}\n\n",
-        FENCE,
-        run_git(&root, &["log", "-n", "5", "--oneline"]),
         FENCE
     ));
 
+    let git_log = run_git(&root, &["log", "-n", "5", "--oneline"]);
+    if git_log != "N/A" {
+        md_body.push_str(&format!(
+            "## Recent Git\n{}text\n{}\n{}\n\n",
+            FENCE, git_log, FENCE
+        ));
+    }
+
     if !hubs.is_empty() {
-        md.push_str("## Core Hub Files (High Impact - Edit Carefully)\n");
+        md_body.push_str("## Core Hubs (High Impact)\n");
         for (file, deg) in hubs.iter().take(10) {
-            md.push_str(&format!("- `{}` — imported by **{}** files\n", file, deg));
+            md_body.push_str(&format!("- `{}` ({} callers)\n", file, deg));
         }
-        md.push('\n');
+        md_body.push('\n');
     }
 
     if !cycles.is_empty() {
-        md.push_str("## Circular Dependencies Detected\n");
+        md_body.push_str("## Circular Dependencies\n");
         for c in &cycles {
-            md.push_str(&format!("- {}\n", c.join(" <-> ")));
+            md_body.push_str(&format!("- {}\n", c.join(" <-> ")));
         }
-        md.push('\n');
+        md_body.push('\n');
     }
 
-    md.push_str("## Module Map & AST Contracts\n");
+    md_body.push_str("## Module Map & AST Contracts\n");
     for f in &files {
         let u = idx_map[&f.file];
         let mut deps: Vec<String> = graph
@@ -1063,153 +1388,235 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         callers.sort();
 
-        md.push_str(&format!("### `{}` ({} lines)\n", f.file, f.lines));
-        md.push_str(&format!(
-            "- **Depends on:** {}\n",
-            if deps.is_empty() {
-                "None".to_string()
-            } else {
+        md_body.push_str(&format!(
+            "### `{}` ({}L, ~{})\n",
+            f.file,
+            f.lines,
+            format_compact_tokens(f.tokens)
+        ));
+        let mut links = Vec::new();
+        if !deps.is_empty() {
+            links.push(format!(
+                "deps: {}",
                 deps.iter()
                     .map(|d| format!("`{}`", d))
                     .collect::<Vec<_>>()
                     .join(", ")
-            }
-        ));
-        md.push_str(&format!(
-            "- **Used by:** {}\n",
-            if callers.is_empty() {
-                "None".to_string()
-            } else {
+            ));
+        }
+        if !callers.is_empty() {
+            links.push(format!(
+                "used_by: {}",
                 callers
                     .iter()
                     .map(|c| format!("`{}`", c))
                     .collect::<Vec<_>>()
                     .join(", ")
-            }
-        ));
-        md.push_str("- **AST Symbols:**\n");
-        if f.symbols.is_empty() {
-            md.push_str("  - None\n");
-        } else {
-            for s in f.symbols.iter().take(cli.max_symbols) {
-                md.push_str(&format!("  - `{}`\n", s));
+            ));
+        }
+        if !links.is_empty() {
+            md_body.push_str(&format!("{}\n", links.join(" | ")));
+        }
+        for s in f.symbols.iter().take(cli.max_symbols) {
+            md_body.push_str(&format!("- `{}`\n", s));
+        }
+        md_body.push('\n');
+    }
+
+    let approx_atlas_tok = estimate_tokens(&md_body) + 24;
+    let md = format!(
+        "# CODEBASE ATLAS: {}\n> Files: {} | Links: {} | Atlas: ~{} tok vs Full Repo: ~{} tok ({:.1}% saved)\n\n{}",
+        project_name,
+        files.len(),
+        json_out.total_edges,
+        format_num(approx_atlas_tok),
+        format_num(total_repo_tokens),
+        saved_pct(approx_atlas_tok, total_repo_tokens),
+        md_body
+    );
+    let atlas_tokens = estimate_tokens(&md);
+    fs::write(out_dir.join("CODEBASE_ATLAS.md"), &md)?;
+
+    // Build multi-file / diff-focus targets
+    let mut focus_targets: Vec<(String, Option<(usize, usize)>)> = Vec::new();
+    let fallback_lines = if cli.focus.len() == 1 && !cli.diff_focus {
+        cli.lines.as_deref()
+    } else {
+        None
+    };
+
+    for raw in &cli.focus {
+        match parse_focus_spec(raw, fallback_lines) {
+            Ok(parsed) => focus_targets.push(parsed),
+            Err(err) => {
+                eprintln!("{}", err);
+                std::process::exit(1);
             }
         }
-        md.push('\n');
     }
-    fs::write(out_dir.join("CODEBASE_ATLAS.md"), md)?;
+
+    if cli.diff_focus {
+        let mut seen: HashSet<String> = focus_targets.iter().map(|(f, _)| f.clone()).collect();
+        for changed in get_git_changed_files(&root) {
+            if idx_map.contains_key(&changed) && seen.insert(changed.clone()) {
+                focus_targets.push((changed, None));
+            }
+        }
+    }
 
     let mut focus_slice_content: Option<String> = None;
-    if let Some(focus_raw) = &cli.focus {
-        let focus_rel = focus_raw
-            .replace('\\', "/")
-            .trim_start_matches("./")
-            .to_string();
-        if let Some(&target_idx) = idx_map.get(&focus_rel) {
-            let full_code = fs::read_to_string(root.join(&focus_rel)).unwrap_or_default();
+    let mut focus_tokens: Option<usize> = None;
+
+    if !focus_targets.is_empty() {
+        let target_set: HashSet<String> = focus_targets.iter().map(|(f, _)| f.clone()).collect();
+        let mut slice_body = String::new();
+        let mut upstream_deps: BTreeMap<String, ()> = BTreeMap::new();
+        let mut direct_callers: BTreeMap<String, ()> = BTreeMap::new();
+        let mut blast_radius: BTreeMap<String, ()> = BTreeMap::new();
+        let mut found_any = false;
+
+        slice_body.push_str("## 1. TARGET CODE\n\n");
+        for (focus_rel, range_opt) in &focus_targets {
+            let Some(&target_idx) = idx_map.get(focus_rel) else {
+                eprintln!("Focus file not found in indexed graph: {}", focus_rel);
+                continue;
+            };
+            found_any = true;
+            let full_code = fs::read_to_string(root.join(focus_rel)).unwrap_or_default();
             let all_lines: Vec<&str> = full_code.lines().collect();
             let total_lines = all_lines.len();
 
-            let (code_heading, code_body) = if let Some(spec) = &cli.lines {
-                match parse_line_range(spec) {
-                    Ok((start, end)) => {
-                        if total_lines == 0 {
-                            ("1. TARGET FILE SLICE (empty file)".to_string(), String::new())
-                        } else {
-                            let s = start.min(total_lines);
-                            let e = end.min(total_lines);
-                            (
-                                format!("1. TARGET FILE SLICE (Lines {}-{} of {})", s, e, total_lines),
-                                all_lines[s - 1..e].join("\n"),
-                            )
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("{}", err);
-                        std::process::exit(1);
-                    }
+            let (label, code_body) = if let Some((start, end)) = range_opt {
+                if total_lines == 0 {
+                    (format!("`{}` (empty)", focus_rel), String::new())
+                } else {
+                    let s = (*start).min(total_lines);
+                    let e = (*end).min(total_lines);
+                    (
+                        format!("`{}` (Lines {}-{} of {})", focus_rel, s, e, total_lines),
+                        all_lines[s - 1..e].join("\n"),
+                    )
                 }
             } else {
-                (
-                    format!("1. TARGET FILE FULL CODE ({} lines)", total_lines),
-                    full_code,
-                )
+                (format!("`{}` ({} lines)", focus_rel, total_lines), full_code)
             };
 
-            let direct_deps: Vec<String> = graph
-                .neighbors_directed(target_idx, Direction::Outgoing)
-                .map(|n| graph[n].clone())
-                .collect();
-            let direct_callers: Vec<String> = graph
-                .neighbors_directed(target_idx, Direction::Incoming)
-                .map(|n| graph[n].clone())
-                .collect();
-            let blast_radius = transitive_callers(&graph, target_idx);
-
-            let mut slice = format!(
-                "# SURGICAL FOCUS SLICE: `{}`\nProject: {}\n\n",
-                focus_rel, project_name
-            );
-            slice.push_str(&format!(
-                "## {}\n{}{}\n{}\n{}\n\n",
-                code_heading, FENCE, meta_map[&focus_rel].lang, code_body, FENCE
+            let chunk_tok = estimate_tokens(&code_body);
+            slice_body.push_str(&format!(
+                "### {} [~{}]\n{}{}\n{}\n{}\n\n",
+                label,
+                format_compact_tokens(chunk_tok),
+                FENCE,
+                meta_map[focus_rel].lang,
+                code_body,
+                FENCE
             ));
-            slice.push_str("## 2. UPSTREAM DEPENDENCIES (Contracts Only)\n");
-            for d in &direct_deps {
-                slice.push_str(&format!("### `{}`\n", d));
-                if let Some(m) = meta_map.get(d) {
-                    for sym in m.symbols.iter().take(cli.max_symbols) {
-                        slice.push_str(&format!("- `{}`\n", sym));
+
+            for n in graph.neighbors_directed(target_idx, Direction::Outgoing) {
+                let d = graph[n].clone();
+                if !target_set.contains(&d) {
+                    upstream_deps.insert(d, ());
+                }
+            }
+            for n in graph.neighbors_directed(target_idx, Direction::Incoming) {
+                let c = graph[n].clone();
+                if !target_set.contains(&c) {
+                    direct_callers.insert(c, ());
+                }
+            }
+            for b in transitive_callers(&graph, target_idx) {
+                if !target_set.contains(&b) {
+                    blast_radius.insert(b, ());
+                }
+            }
+        }
+
+        if found_any {
+            slice_body.push_str("## 2. UPSTREAM DEPENDENCIES (Contracts Only)\n");
+            if upstream_deps.is_empty() {
+                slice_body.push_str("- None\n");
+            } else {
+                for d in upstream_deps.keys() {
+                    slice_body.push_str(&format!("### `{}`\n", d));
+                    if let Some(m) = meta_map.get(d) {
+                        for sym in m.symbols.iter().take(cli.max_symbols) {
+                            slice_body.push_str(&format!("- `{}`\n", sym));
+                        }
                     }
                 }
             }
-            slice.push_str("\n## 3. DIRECT CALLERS (Must Not Break)\n");
-            for c in &direct_callers {
-                slice.push_str(&format!("- `{}`\n", c));
+
+            slice_body.push_str("\n## 3. DIRECT CALLERS (Must Not Break)\n");
+            if direct_callers.is_empty() {
+                slice_body.push_str("- None\n");
+            } else {
+                for c in direct_callers.keys() {
+                    slice_body.push_str(&format!("- `{}`\n", c));
+                }
             }
-            slice.push_str(&format!(
-                "\n## 4. FULL TRANSITIVE BLAST RADIUS ({} files)\n",
+
+            slice_body.push_str(&format!(
+                "\n## 4. TRANSITIVE BLAST RADIUS ({} files)\n",
                 blast_radius.len()
             ));
-            for b in &blast_radius {
-                slice.push_str(&format!("- `{}`\n", b));
+            if blast_radius.is_empty() {
+                slice_body.push_str("- None\n");
+            } else {
+                for b in blast_radius.keys() {
+                    slice_body.push_str(&format!("- `{}`\n", b));
+                }
             }
-            fs::write(out_dir.join("FOCUS_SLICE.md"), &slice)?;
-            println!(
-                "Generated surgical slice: {}",
-                out_dir.join("FOCUS_SLICE.md").display()
+
+            let approx_slice_tok = estimate_tokens(&slice_body) + 24;
+            let targets_title = focus_targets
+                .iter()
+                .map(|(f, r)| match r {
+                    Some((s, e)) => format!("`{}:{}-{}`", f, s, e),
+                    None => format!("`{}`", f),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let slice = format!(
+                "# SURGICAL FOCUS SLICE: {}\n> Project: {} | Slice: ~{} tok vs Full Repo: ~{} tok ({:.1}% saved)\n\n{}",
+                targets_title,
+                project_name,
+                format_num(approx_slice_tok),
+                format_num(total_repo_tokens),
+                saved_pct(approx_slice_tok, total_repo_tokens),
+                slice_body
             );
+            let tok = estimate_tokens(&slice);
+            fs::write(out_dir.join("FOCUS_SLICE.md"), &slice)?;
+            focus_tokens = Some(tok);
             focus_slice_content = Some(slice);
-        } else {
-            eprintln!("Focus file not found in indexed graph: {}", focus_rel);
         }
     }
 
+    let mut handoff_tokens: Option<usize> = None;
     if cli.handoff {
-        let mut h = format!("# FRESH CHAT HANDOFF: {}\n\n", project_name);
-        h.push_str("## STRICT AI OUTPUT PROTOCOL (FOLLOW EXACTLY)\n");
-        h.push_str("- Cold-start rule: use the Project Folder Tree below first; never ask for full files when a line range (`--lines START:END`) is enough.\n");
-        h.push_str("- NEVER rewrite full source files. Output ONLY surgical SEARCH/REPLACE blocks.\n");
-        h.push_str("- Wrap all patch blocks inside ONE ready-to-run bash command so the user pastes once in terminal to write `atlas/PATCH.md` and auto-apply:\n");
-        h.push_str(&format!(
-            "{}bash\nmkdir -p atlas && cat << 'ATLAS_PATCH_EOF' > atlas/PATCH.md\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (include 2 unchanged lines for uniqueness)\n=======\nupdated lines\n>>>>>>> REPLACE\nATLAS_PATCH_EOF\ncode-atlas --apply atlas/PATCH.md\n{}\n",
+        let mut h_body = String::new();
+        h_body.push_str("## STRICT AI PROTOCOL\n");
+        h_body.push_str("- NEVER rewrite full source files. Output ONLY surgical SEARCH/REPLACE blocks in ONE bash command:\n");
+        h_body.push_str(&format!(
+            "{}bash\nmkdir -p atlas && cat << 'ATLAS_PATCH_EOF' > atlas/PATCH.md\nFILE: path/to/file.ts\n<<<<<<< SEARCH\nexact existing lines (2 unchanged context lines)\n=======\nupdated lines\n>>>>>>> REPLACE\nATLAS_PATCH_EOF\ncode-atlas --apply atlas/PATCH.md\n{}\n",
             FENCE, FENCE
         ));
-        h.push_str("- Leave SEARCH empty to create a new file. Full tool guide: `atlas/AI_GUIDE.md`.\n\n");
+        h_body.push_str("- Leave SEARCH empty for new files. For more code, give `code-atlas --focus file:START-END`. Full manual: `atlas/AI_GUIDE.md`.\n\n");
 
         if !cfg.rules.is_empty() {
-            h.push_str("## LOCKED PROJECT RULES\n");
+            h_body.push_str("## LOCKED RULES\n");
             for r in &cfg.rules {
-                h.push_str(&format!("- {}\n", r));
+                h_body.push_str(&format!("- {}\n", r));
             }
-            h.push('\n');
+            h_body.push('\n');
         }
 
         let err_path = out_dir.join("LAST_ERROR.txt");
         if err_path.exists() {
             if let Ok(err_txt) = fs::read_to_string(&err_path) {
                 if !err_txt.trim().is_empty() {
-                    h.push_str(&format!(
+                    h_body.push_str(&format!(
                         "## LAST BUILD / TEST ERROR\n{}text\n{}\n{}\n\n",
                         FENCE,
                         err_txt.trim(),
@@ -1223,8 +1630,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if audit_path.exists() {
             if let Ok(audit_txt) = fs::read_to_string(&audit_path) {
                 if !audit_txt.trim().is_empty() && audit_txt.len() <= 4096 {
-                    h.push_str(&format!(
-                        "## LATEST VISUAL AUDIT REPORT (atlas/audit-report.json)\n{}json\n{}\n{}\n\n",
+                    h_body.push_str(&format!(
+                        "## VISUAL AUDIT (atlas/audit-report.json)\n{}json\n{}\n{}\n\n",
                         FENCE,
                         audit_txt.trim(),
                         FENCE
@@ -1233,41 +1640,109 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        h.push_str(&format!(
-            "## WORKING TREE STATUS\n{}text\n{}\n---\n{}\n{}\n\n",
-            FENCE,
-            run_git(&root, &["status", "-s"]),
-            run_git(&root, &["diff", "--stat"]),
-            FENCE
-        ));
+        let git_status = run_git(&root, &["status", "-s"]);
+        let git_diff = run_git(&root, &["diff", "--stat"]);
+        if git_status != "N/A" || git_diff != "N/A" {
+            h_body.push_str(&format!(
+                "## GIT STATUS\n{}text\n{}\n---\n{}\n{}\n\n",
+                FENCE, git_status, git_diff, FENCE
+            ));
+        }
 
-        h.push_str(&format!(
-            "## COMPACT PROJECT TREE ({} files, {} links)\n{}text\n{}\n{}\n\n",
-            files.len(),
-            json_out.total_edges,
+        h_body.push_str(&format!(
+            "## PROJECT TREE\n{}text\n{}\n{}\n\n",
             FENCE,
             project_tree.trim_end(),
             FENCE
         ));
 
         if let Some(slice) = focus_slice_content {
-            h.push_str("---\n\n");
-            h.push_str(&slice);
+            h_body.push_str("---\n\n");
+            h_body.push_str(&slice);
         }
 
-        fs::write(out_dir.join("HANDOFF.md"), h)?;
-        println!(
-            "Generated fresh-chat handoff: {}",
-            out_dir.join("HANDOFF.md").display()
+        let approx_h_tok = estimate_tokens(&h_body) + 24;
+        let h = format!(
+            "# FRESH CHAT HANDOFF: {}\n> Handoff: ~{} tok vs Full Repo: ~{} tok ({:.1}% saved)\n\n{}",
+            project_name,
+            format_num(approx_h_tok),
+            format_num(total_repo_tokens),
+            saved_pct(approx_h_tok, total_repo_tokens),
+            h_body
         );
+        let tok = estimate_tokens(&h);
+        fs::write(out_dir.join("HANDOFF.md"), &h)?;
+        handoff_tokens = Some(tok);
     }
 
-    println!(
-        "Code Atlas v1.3 complete: {} files, {} links -> {}",
-        files.len(),
-        json_out.total_edges,
-        out_dir.display()
+    // Record primary artifact in telemetry
+    let (primary_mode, primary_artifact, primary_tokens) = if let Some(ht) = handoff_tokens {
+        ("handoff", "atlas/HANDOFF.md", ht)
+    } else if let Some(ft) = focus_tokens {
+        ("focus", "atlas/FOCUS_SLICE.md", ft)
+    } else {
+        ("scan", "atlas/CODEBASE_ATLAS.md", atlas_tokens)
+    };
+
+    let stats = record_token_run(
+        &out_dir,
+        primary_mode,
+        primary_artifact,
+        primary_tokens,
+        total_repo_tokens,
     );
+
+    println!(
+        "=== Token Receipt (code-atlas v1.4.0 | {} files, {} links) ===",
+        files.len(),
+        json_out.total_edges
+    );
+    println!(
+        "  Full Repo (raw code):  ~{} tokens",
+        format_num(total_repo_tokens)
+    );
+    println!(
+        "  PROJECT_TREE.txt:      ~{} tokens ({:.1}% saved)",
+        format_num(tree_tokens),
+        saved_pct(tree_tokens, total_repo_tokens)
+    );
+    println!(
+        "  CODEBASE_ATLAS.md:     ~{} tokens ({:.1}% saved)",
+        format_num(atlas_tokens),
+        saved_pct(atlas_tokens, total_repo_tokens)
+    );
+    if let Some(ft) = focus_tokens {
+        println!(
+            "  FOCUS_SLICE.md:        ~{} tokens ({:.1}% saved)",
+            format_num(ft),
+            saved_pct(ft, total_repo_tokens)
+        );
+    }
+    if let Some(ht) = handoff_tokens {
+        println!(
+            "  HANDOFF.md:            ~{} tokens ({:.1}% saved)",
+            format_num(ht),
+            saved_pct(ht, total_repo_tokens)
+        );
+    }
+    println!(
+        "  Cumulative ({} runs):   ~{} used | ~{} saved ({:.1}%)",
+        stats.total_runs,
+        format_num(stats.total_tokens_used),
+        format_num(stats.total_tokens_saved),
+        saved_pct(stats.total_tokens_used, stats.total_baseline_tokens)
+    );
+
+    if let Some(check_tok) = handoff_tokens.or(focus_tokens) {
+        if check_tok > cli.budget {
+            println!(
+                "  [Budget Alert] {} is ~{} tokens (budget: {}). Trim using --focus file:START-END.",
+                primary_artifact,
+                format_num(check_tok),
+                format_num(cli.budget)
+            );
+        }
+    }
 
     if verify_failed {
         std::process::exit(1);

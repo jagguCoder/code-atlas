@@ -25,7 +25,7 @@ function getWorkspaceRoot() {
   return folders[0].uri.fsPath;
 }
 
-function runAtlas(args, cwd, openFileRel, doneLabel) {
+function runAtlas(args, cwd, openFileRel, doneLabel, showFullOutput = false) {
   const bin = resolveBinary();
   vscode.window.withProgress(
     {
@@ -41,6 +41,12 @@ function runAtlas(args, cwd, openFileRel, doneLabel) {
             vscode.window.showErrorMessage(`Code Atlas Error: ${msg.slice(0, 300)}`);
             resolve();
             return;
+          }
+          if (showFullOutput) {
+            const outChannel = vscode.window.createOutputChannel("Code Atlas Telemetry");
+            outChannel.clear();
+            outChannel.appendLine(stdout.trim());
+            outChannel.show(true);
           }
           if (openFileRel) {
             const target = path.join(cwd, openFileRel);
@@ -116,7 +122,7 @@ function activate(context) {
         vscode.window.showErrorMessage("Code Atlas: File current workspace ke andar honi chahiye.");
         return;
       }
-      const args = ["--path", root, "--out", "atlas", "--focus", rel, "--handoff"];
+      const args = ["--path", root, "--out", "atlas", "--handoff"];
       const sel = editor.selection;
       let label = `Building Handoff (${rel})`;
       if (sel && !sel.isEmpty) {
@@ -125,8 +131,10 @@ function activate(context) {
           sel.end.character === 0 && sel.end.line > sel.start.line
             ? sel.end.line
             : sel.end.line + 1;
-        args.push("--lines", `${startLine}:${endLine}`);
-        label = `Low-Token Handoff (${rel} L${startLine}-${endLine})`;
+        args.push("--focus", `${rel}:${startLine}-${endLine}`);
+        label = `Low-Token Handoff (${rel}:${startLine}-${endLine})`;
+      } else {
+        args.push("--focus", rel);
       }
       runAtlas(args, root, "atlas/HANDOFF.md", label);
     })
@@ -154,8 +162,17 @@ function activate(context) {
         ["--path", root, "--out", "atlas", "--apply", "atlas/PATCH.md"],
         root,
         null,
-        "Applying AI Patch"
+        "Applying AI Patch",
+        true
       );
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("codeAtlas.showStats", () => {
+      const root = getWorkspaceRoot();
+      if (!root) return;
+      runAtlas(["--path", root, "--out", "atlas", "--stats"], root, null, "Loading Token Stats", true);
     })
   );
 }
