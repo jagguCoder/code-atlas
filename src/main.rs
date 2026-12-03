@@ -204,54 +204,7 @@ fn parse_line_range(spec: &str) -> Result<(usize, usize), String> {
 
 fn write_ai_guide(out_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let guide_path = out_dir.join("AI_GUIDE.md");
-    let content = format!(
-        "# Code Atlas — AI Operating Manual\n\n\
-You are working inside a repository indexed by `code-atlas` (a deterministic Rust AST & dependency mapper).\n\
-Follow this protocol strictly to minimize token usage and prevent broken edits.\n\n\
-## 1. Cold-Start Protocol (If You Are New to This Project)\n\n\
-If this is a fresh chat and you know nothing about the repo yet, DO NOT ask for raw source files blindly.\n\
-1. **Inspect Folder & File Tree First:** Read `atlas/PROJECT_TREE.txt` and `.atlas.json` (locked rules + `verify_cmd`).\n\
-2. **Read the Architectural Map:** Read `atlas/CODEBASE_ATLAS.md` for AST symbols, hub files, and dependency links.\n\
-3. **Slice Only What You Need:** Read `atlas/FOCUS_SLICE.md` or `atlas/HANDOFF.md`. For files >250 lines, request only the needed line range (`code-atlas --focus <file> --lines START:END --handoff`).\n\
-4. **Check Blast Radius:** Inspect Direct Callers & Transitive Blast Radius before changing any exported type or signature.\n\n\
-## 2. Exact `atlas/` Directory Structure\n\n\
-{f}text\n\
-<project-root>/\n\
-├── .atlas.json                  # Config: project, verify_cmd, locked rules, custom ignores\n\
-└── atlas/\n\
-    ├── AI_GUIDE.md              # This operating manual\n\
-    ├── PROJECT_TREE.txt         # Ultra-compact folder/file tree with line counts\n\
-    ├── CODEBASE_ATLAS.md        # Module map, AST symbols, hubs, cycles, recent git log\n\
-    ├── DEPENDENCY_GRAPH.json    # Machine-readable nodes, imports, edges, cycles\n\
-    ├── DEPENDENCY_GRAPH.mmd     # Mermaid flowchart of internal dependencies\n\
-    ├── FOCUS_SLICE.md           # Target file (or --lines slice) + contracts + blast radius\n\
-    ├── HANDOFF.md               # Fresh-chat bundle (protocol + rules + errors + tree + slice)\n\
-    ├── PATCH.md                 # AI SEARCH/REPLACE blocks input for --apply\n\
-    ├── LAST_ERROR.txt           # Last 60 lines of failed --verify command\n\
-    ├── visual-audit.mjs         # Playwright layout audit script (--init-audit)\n\
-    ├── audit-report.json        # Overflow & broken-image metrics JSON\n\
-    └── audit-screenshot.png     # Single lightweight full-page PNG\n\
-{f}\n\n\
-## 3. Mandatory Output Format (1-Paste Terminal Patch Only)\n\n\
-- NEVER rewrite full source files.\n\
-- ALWAYS wrap all surgical SEARCH/REPLACE blocks in ONE copy-pasteable bash command that writes `atlas/PATCH.md` and runs `code-atlas --apply atlas/PATCH.md`:\n\n\
-{f}bash\n\
-mkdir -p atlas && cat << 'ATLAS_PATCH_EOF' > atlas/PATCH.md\n\
-FILE: src/example.ts\n\
-<<<<<<< SEARCH\n\
-exact existing lines (include 2 unchanged lines for uniqueness)\n\
-=======\n\
-updated lines\n\
->>>>>>> REPLACE\n\
-ATLAS_PATCH_EOF\n\
-code-atlas --apply atlas/PATCH.md\n\
-{f}\n\n\
-- Relative paths only. Each SEARCH block must match exactly once (atomic apply).\n\
-- Leave SEARCH empty to create a brand-new file.\n\
-- Keep explanations short (2-4 bullets); rely on `atlas/LAST_ERROR.txt` and `atlas/audit-report.json` instead of full logs or videos.\n",
-        f = FENCE
-    );
-    fs::write(&guide_path, content)?;
+    fs::write(&guide_path, include_str!("../AI_GUIDE.md"))?;
     Ok(guide_path)
 }
 
