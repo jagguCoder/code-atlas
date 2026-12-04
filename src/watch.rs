@@ -60,12 +60,17 @@ fn collect_meta(
             continue;
         };
         if ft.is_dir() {
+            if is_atlas_dir && name == "checkpoints" {
+                continue;
+            }
             if !is_atlas_dir && (name.starts_with('.') || skip_dirs.contains(name)) {
                 continue;
             }
             collect_meta(&path, base, scope, skip_dirs, is_atlas_dir, out);
         } else if ft.is_file() {
-            if (is_atlas_dir && name == "TOKEN_STATS.json") || name == ".DS_Store" {
+            if (is_atlas_dir && (name == "TOKEN_STATS.json" || name == "CACHE.json"))
+                || name == ".DS_Store"
+            {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -144,10 +149,14 @@ pub fn run_watch(
             println!("  {}  {}", ui::repo_badge(alias), rc.path);
         }
     } else {
-        println!("  {}  {}", ui::repo_badge("project"), collapse_home(hub_root));
+        println!(
+            "  {}  {}",
+            ui::repo_badge("project"),
+            collapse_home(hub_root)
+        );
     }
     println!();
-    ui::print_info("Live Monitor ON — har file change aur atlas/ AI output real-time dikhega (Ctrl+C to stop).");
+    ui::print_info("Live Monitor ON — har file edit aur atlas/ AI output real-time dikhega (Ctrl+C to stop).");
     println!();
 
     let initial_raw = snapshot_all(hub_root, out_dir, cfg, &skip_dirs);
@@ -198,6 +207,7 @@ pub fn run_watch(
                             );
                             if display_key.ends_with("FOCUS_SLICE.md")
                                 || display_key.ends_with("HANDOFF.md")
+                                || display_key.ends_with("AUDIT_REPORT.md")
                                 || display_key.ends_with("LAST_ERROR.txt")
                             {
                                 ai_banner = Some((

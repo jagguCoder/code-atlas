@@ -11,6 +11,13 @@ pub enum ChangeKind {
     Same,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Critical,
+    High,
+    Medium,
+}
+
 fn truncate_tag(s: &str, max_len: usize) -> String {
     let mut out: String = s.chars().take(max_len).collect();
     if out.is_empty() {
@@ -84,6 +91,22 @@ pub fn log_live_event(ts: &str, kind: ChangeKind, scope: &str, path: &str, detai
     );
 }
 
+pub fn log_finding(sev: Severity, category: &str, location: &str, message: &str) {
+    let sev_badge = match sev {
+        Severity::Critical => format!("{}", style("CRITICAL").red().bold()),
+        Severity::High => format!("{}", style("HIGH    ").yellow().bold()),
+        Severity::Medium => format!("{}", style("MEDIUM  ").blue().bold()),
+    };
+    let cat = format!("[{:^10}]", truncate_tag(category, 10));
+    println!(
+        "  {} {}  {}\n             {}",
+        sev_badge,
+        style(cat).cyan(),
+        style(location).white().bold(),
+        style(message).dim()
+    );
+}
+
 pub fn print_output_banner(label: &str, dest_path: &str, detail: &str) {
     println!(
         "\n{} {}  {}  {}",
@@ -96,7 +119,7 @@ pub fn print_output_banner(label: &str, dest_path: &str, detail: &str) {
 
 pub fn print_banner(version: &str, mode_label: &str) {
     let title = format!("◈ CODE ATLAS  v{}   {}", version, mode_label);
-    let sub = "Polyglot AST Slicer · Multi-Repo Workspace · Live Tracker";
+    let sub = "Polyglot AST · Loophole Auditor · Multi-Repo · Live Tracker";
     let w = title.chars().count().max(sub.chars().count()) + 4;
     let bar = "─".repeat(w);
     let pad_t = " ".repeat(w.saturating_sub(title.chars().count() + 2));

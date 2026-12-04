@@ -1,3 +1,4 @@
+use crate::checkpoint::{save_checkpoint, CheckpointEntry};
 use crate::config::{collapse_home, resolve_repo_path, AtlasConfig, RepoRole};
 use crate::telemetry::estimate_tokens;
 use crate::ui::{self, ChangeKind};
@@ -22,6 +23,7 @@ pub struct PatchResult {
 struct FilePatchMeta {
     existed: bool,
     old_lines: usize,
+    old_content: Option<String>,
     blocks: usize,
     scope: String,
 }
@@ -83,7 +85,6 @@ pub fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
             });
             continue;
         }
-
         i += 1;
     }
 
@@ -192,6 +193,7 @@ fn find_closest_snippet_hint(content: &str, search: &str) -> String {
 
 pub fn apply_patch_file(
     hub_root: &Path,
+    out_dir: &Path,
     cfg: &AtlasConfig,
     patch_path: &Path,
     dry_run: bool,
@@ -217,23 +219,26 @@ pub fn apply_patch_file(
         }
 
         if block.search.is_empty() {
-            let existed = target.exists();
-            let old_lines = if existed {
-                fs::read_to_string(&target)
-                    .map(|s| s.lines().count())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            meta_map
-                .entry(block.file.clone())
-                .and_modify(|m| m.blocks += 1)
-                .or_insert(FilePatchMeta {
-                    existed,
-                    old_lines,
-                    blocks: 1,
-                    scope,
-                });
+            if !meta_map.contains_key(&block.file) {
+                let existed = target.exists();
+                let old_content = if existed {
+                    fs::read_to_string(&target).ok()
+                } else {
+                    None
+                };
+                let old_lines = old_content.as_deref().map(|s| s.lines().count()).unwrap_or(0);
+                meta_map.insert(
+                    block.file.clone(),
+                    FilePatchMeta {
+                        existed,
+                        old_lines,
+                        old_content,
+                        blocks: 0,
+                        scope,
+                    },
+                );
+            }
+            meta_map.get_mut(&block.file).unwrap().blocks += 1;
             staged.insert(block.file.clone(), (target, block.replace.clone()));
             continue;
         }
@@ -241,27 +246,29 @@ pub fn apply_patch_file(
         let current = if let Some((_, existing)) = staged.get(&block.file) {
             existing.clone()
         } else {
-            fs::read_to_string(&target)
-                .map_err(|_| {
-                    format!(
-                        "Block #{} failed: target file '{}' does not exist at '{}'.",
-                        idx + 1,
-                        block.file,
-                        target.display()
-                    )
-                })?
-                .replace("\r\n", "\n")
+            let disk = fs::read_to_string(&target).map_err(|_| {
+                format!(
+                    "Block #{} failed: target file '{}' does not exist at '{}'.",
+                    idx + 1,
+                    block.file,
+                    target.display()
+                )
+            })?;
+            let norm = disk.replace("\r\n", "\n");
+            meta_map.insert(
+                block.file.clone(),
+                FilePatchMeta {
+                    existed: true,
+                    old_lines: norm.lines().count(),
+                    old_content: Some(disk),
+                    blocks: 0,
+                    scope,
+                },
+            );
+            norm
         };
 
-        meta_map
-            .entry(block.file.clone())
-            .and_modify(|m| m.blocks += 1)
-            .or_insert(FilePatchMeta {
-                existed: true,
-                old_lines: current.lines().count(),
-                blocks: 1,
-                scope,
-            });
+        meta_map.get_mut(&block.file).unwrap().blocks += 1;
 
         let count = current.matches(&block.search).count();
         if count == 0 {
@@ -288,6 +295,28 @@ pub fn apply_patch_file(
 
     let mut touched: Vec<String> = staged.keys().cloned().collect();
     touched.sort();
+
+    if !dry_run {
+        let mut cp_entries = Vec::new();
+        for key in &touched {
+            let (target, _) = &staged[key];
+            let meta = &meta_map[key];
+            cp_entries.push(CheckpointEntry {
+                display_key: key.clone(),
+                abs_path: target.to_string_lossy().to_string(),
+                scope: meta.scope.clone(),
+                existed: meta.existed,
+                content: meta.old_content.clone(),
+            });
+        }
+        if let Ok(cp_path) = save_checkpoint(out_dir, &patch_path.to_string_lossy(), cp_entries) {
+            ui::print_info(&format!(
+                "Checkpoint saved -> {} (run `code-atlas --undo` to revert)",
+                collapse_home(&cp_path)
+            ));
+        }
+    }
+
     let mut full_rewrite_tokens: usize = 0;
 
     ui::print_section(if dry_run {

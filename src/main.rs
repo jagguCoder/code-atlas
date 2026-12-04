@@ -1,3 +1,6 @@
+mod audit;
+mod cache;
+mod checkpoint;
 mod config;
 mod discover;
 mod parser;
@@ -6,12 +9,14 @@ mod telemetry;
 mod ui;
 mod watch;
 
+use audit::AuditFileRef;
+use cache::{file_mtime_sec, CachedFile, ScanCache};
 use clap::Parser as ClapParser;
 use config::{collapse_home, resolve_repo_path, AtlasConfig, RepoRole};
 use ignore::WalkBuilder;
 use parser::{
-    analyze_file, extract_skeleton, extract_symbol_slice, resolve_import, should_index_file,
-    SymbolSpan,
+    analyze_file, extract_skeleton, extract_symbol_slice, load_tsconfig_aliases, resolve_import,
+    should_index_file, SymbolSpan, TsAlias,
 };
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
@@ -20,12 +25,12 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use ui::ChangeKind;
+use std::process::{Command, Stdio};
 use telemetry::{
     estimate_tokens, format_compact_tokens, format_num, print_cumulative_stats, record_token_run,
     saved_pct,
 };
+use ui::ChangeKind;
 
 const FENCE: &str = "\x60\x60\x60";
 const AI_GUIDE_CONTENT: &str = include_str!("../AI_GUIDE.md");
@@ -34,7 +39,7 @@ const AI_GUIDE_CONTENT: &str = include_str!("../AI_GUIDE.md");
 #[command(
     name = "code-atlas",
     version,
-    about = "Deterministic AST Codebase Atlas, Multi-Repo Workspace Slicer, AI Patch Bridge & Token Meter"
+    about = "Universal Polyglot AST Slicer, Multi-Repo Workspace Engine, Loophole Auditor & Token Meter"
 )]
 struct Cli {
     /// Project or workspace hub root directory
@@ -45,7 +50,7 @@ struct Cli {
     #[arg(short, long, default_value = "atlas")]
     out: PathBuf,
 
-    /// Comma-separated targets with optional :START-END or #Symbol (e.g. engine-dev:src/core.ts#init)
+    /// Comma-separated targets with optional :START-END or #Symbol
     #[arg(short, long, value_delimiter = ',')]
     focus: Vec<String>,
 
@@ -53,11 +58,11 @@ struct Cli {
     #[arg(long)]
     lines: Option<String>,
 
-    /// Output ultra-compact AST skeleton (imports + signatures + line ranges) for --focus targets
+    /// Output ultra-compact AST skeleton for --focus targets
     #[arg(long)]
     skeleton: bool,
 
-    /// Filter workspace scan/map to specific repo aliases (comma-separated, e.g. engine-dev,docs)
+    /// Filter workspace scan/map to specific repo aliases (comma-separated)
     #[arg(long, value_delimiter = ',')]
     scope: Vec<String>,
 
@@ -73,7 +78,7 @@ struct Cli {
     #[arg(long, default_value_t = 3500)]
     budget: usize,
 
-    /// Interactive setup wizard (Single Folder OR Multi-Folder Product Workspace with system scanner)
+    /// Interactive setup wizard (Single Folder OR Multi-Folder Product Workspace)
     #[arg(long)]
     init: bool,
 
@@ -89,7 +94,7 @@ struct Cli {
     #[arg(long)]
     handoff: bool,
 
-    /// Apply AI-generated SEARCH/REPLACE patch blocks from a file (e.g. atlas/PATCH.md)
+    /// Apply AI-generated SEARCH/REPLACE patch blocks from a file (auto-checkpoints first)
     #[arg(long)]
     apply: Option<PathBuf>,
 
@@ -97,7 +102,31 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
-    /// Run a build/test command and save compact failure logs to atlas/LAST_ERROR.txt
+    /// Roll back the last applied patch across all repos from atlas/checkpoints/
+    #[arg(long)]
+    undo: bool,
+
+    /// Run Deep Loophole Audit (security, memory leaks, broken imports, coverage, drift) -> atlas/AUDIT_REPORT.md
+    #[arg(long)]
+    audit: bool,
+
+    /// With --audit: also run real compiler (tsc/cargo), npm test, and npm audit gates
+    #[arg(long)]
+    runtime: bool,
+
+    /// With --audit: probe a live URL in headless Playwright for runtime console/network/layout errors
+    #[arg(long)]
+    url: Option<String>,
+
+    /// Live color-coded monitor for real-time file changes & atlas/ AI output updates
+    #[arg(long)]
+    watch: bool,
+
+    /// Bypass atlas/CACHE.json and force fresh parsing of all files
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Run a custom build/test command and save compact failure logs to atlas/LAST_ERROR.txt
     #[arg(long)]
     verify: Option<String>,
 
@@ -108,10 +137,6 @@ struct Cli {
     /// Reset cumulative token statistics
     #[arg(long)]
     reset_stats: bool,
-
-    /// Live color-coded monitor for real-time file changes & atlas/ AI output updates
-    #[arg(long)]
-    watch: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -144,6 +169,67 @@ struct GraphJson {
     circular_dependencies: Vec<Vec<String>>,
     nodes: Vec<FileMeta>,
     edges: Vec<EdgeInfo>,
+}
+
+struct ArtifactEvent {
+    kind: ChangeKind,
+    name: String,
+    detail: String,
+}
+
+fn write_tracked_artifact(
+    out_dir: &Path,
+    filename: &str,
+    content: &str,
+    events: &mut Vec<ArtifactEvent>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = out_dir.join(filename);
+    let new_lines = content.lines().count();
+    let new_tok = estimate_tokens(content);
+
+    let (kind, detail) = if let Ok(existing) = fs::read_to_string(&target) {
+        if existing == content {
+            (ChangeKind::Same, format!("~{} tok", format_num(new_tok)))
+        } else {
+            let old_lines = existing.lines().count();
+            let diff = new_lines as isize - old_lines as isize;
+            let diff_str = if diff > 0 {
+                format!("+{}L", diff)
+            } else if diff < 0 {
+                format!("{}L", diff)
+            } else {
+                "±0L".to_string()
+            };
+            fs::write(&target, content)?;
+            (
+                ChangeKind::Updated,
+                format!(
+                    "({}, ~{} tok -> {})",
+                    diff_str,
+                    format_num(new_tok),
+                    collapse_home(&target)
+                ),
+            )
+        }
+    } else {
+        fs::write(&target, content)?;
+        (
+            ChangeKind::Created,
+            format!(
+                "(+{}L, ~{} tok -> {})",
+                new_lines,
+                format_num(new_tok),
+                collapse_home(&target)
+            ),
+        )
+    };
+
+    events.push(ArtifactEvent {
+        kind,
+        name: format!("atlas/{}", filename),
+        detail,
+    });
+    Ok(())
 }
 
 enum TreeEntry {
@@ -249,11 +335,7 @@ fn build_project_tree(
         ));
         let mut root_map: BTreeMap<String, TreeEntry> = BTreeMap::new();
         for f in repo_files {
-            let rel = f
-                .file
-                .split_once(':')
-                .map(|(_, r)| r)
-                .unwrap_or(&f.file);
+            let rel = f.file.split_once(':').map(|(_, r)| r).unwrap_or(&f.file);
             let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
             insert_tree(&mut root_map, &parts, f.lines, f.tokens);
         }
@@ -304,7 +386,6 @@ fn parse_focus_spec(raw: &str, fallback_lines: Option<&str>) -> Result<FocusSpec
         _ => (cleaned, None),
     };
 
-    // Check trailing :START:END (two pure numeric segments)
     let rev_parts: Vec<&str> = before_hash.rsplitn(3, ':').collect();
     if rev_parts.len() == 3
         && !rev_parts[0].is_empty()
@@ -320,7 +401,6 @@ fn parse_focus_spec(raw: &str, fallback_lines: Option<&str>) -> Result<FocusSpec
         });
     }
 
-    // Check trailing :START-END
     if let Some((left, right)) = before_hash.rsplit_once(':') {
         if right.contains('-') {
             if let Ok(range) = parse_line_range(right) {
@@ -400,11 +480,15 @@ fn run_verify_cmd(
     let output = if cfg!(target_os = "windows") {
         Command::new("cmd")
             .args(["/C", cmd_str])
+            .env("CI", "1")
+            .stdin(Stdio::null())
             .current_dir(cwd)
             .output()?
     } else {
         Command::new("sh")
             .args(["-c", cmd_str])
+            .env("CI", "1")
+            .stdin(Stdio::null())
             .current_dir(cwd)
             .output()?
     };
@@ -435,13 +519,22 @@ fn run_verify_cmd(
             trimmed
         );
         fs::write(&err_log, &report)?;
-        ui::log_file_change(ChangeKind::Updated, "atlas", "atlas/LAST_ERROR.txt", &format!("(~{} tok -> {})", format_num(estimate_tokens(&report)), collapse_home(&err_log)));
-        ui::print_output_banner("ERROR LOG READY FOR AI", &collapse_home(&err_log), "(upload this file to AI)");
-        ui::print_error(&format!(
-            "Verify FAILED [{}] (saved ~{} tok log -> atlas/LAST_ERROR.txt)",
-            label,
-            format_num(estimate_tokens(&report))
-        ));
+        ui::print_error(&format!("Verify FAILED [{}]", label));
+        ui::log_file_change(
+            ChangeKind::Updated,
+            "atlas",
+            "atlas/LAST_ERROR.txt",
+            &format!(
+                "(~{} tok -> {})",
+                format_num(estimate_tokens(&report)),
+                collapse_home(&err_log)
+            ),
+        );
+        ui::print_output_banner(
+            "ERROR LOG READY FOR AI",
+            &collapse_home(&err_log),
+            "(upload this file to AI)",
+        );
         eprintln!("{}", trimmed);
         Ok(false)
     }
@@ -470,15 +563,27 @@ fn scan_directory(
     scan_root: &Path,
     repo_alias: Option<&str>,
     skip_dirs: &HashSet<String>,
+    use_cache: bool,
+    old_cache: &ScanCache,
+    new_cache: &mut ScanCache,
+    cache_hits: &mut usize,
     files_out: &mut Vec<FileMeta>,
     pkg_entries: &mut HashMap<String, String>,
+    ts_aliases: &mut Vec<TsAlias>,
 ) {
-    // Register package.json name -> entry point for cross-repo/monorepo linking
+    ts_aliases.extend(load_tsconfig_aliases(scan_root, repo_alias));
+
     let pkg_path = scan_root.join("package.json");
     if let Ok(raw) = fs::read_to_string(&pkg_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) {
-                for cand in ["src/index.ts", "src/index.tsx", "src/index.js", "index.ts", "index.js"] {
+                for cand in [
+                    "src/index.ts",
+                    "src/index.tsx",
+                    "src/index.js",
+                    "index.ts",
+                    "index.js",
+                ] {
                     if scan_root.join(cand).exists() {
                         let key = match repo_alias {
                             Some(a) => format!("{}:{}", a, cand),
@@ -512,18 +617,12 @@ fn scan_directory(
         let Ok(fs_meta) = fs::metadata(path) else {
             continue;
         };
-        if fs_meta.len() > 512 * 1024 {
+        let len = fs_meta.len();
+        if len > 512 * 1024 {
             continue;
         }
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
-        if content.as_bytes().iter().take(1024).any(|&b| b == 0) {
-            continue;
-        }
-        let Some((lang, imports, symbols)) = analyze_file(path, &content) else {
-            continue;
-        };
+        let mtime = file_mtime_sec(&fs_meta);
+        let abs_key = path.to_string_lossy().to_string();
 
         let rel = path
             .strip_prefix(scan_root)
@@ -535,13 +634,58 @@ fn scan_directory(
             None => rel,
         };
 
+        if use_cache {
+            if let Some(hit) = old_cache.entries.get(&abs_key) {
+                if hit.len == len && hit.mtime_sec == mtime {
+                    *cache_hits += 1;
+                    new_cache.entries.insert(abs_key, hit.clone());
+                    files_out.push(FileMeta {
+                        file: file_key,
+                        repo: repo_alias.map(|s| s.to_string()),
+                        abs_path: path.to_path_buf(),
+                        lang: hit.lang.clone(),
+                        lines: hit.lines,
+                        tokens: hit.tokens,
+                        raw_imports: hit.raw_imports.clone(),
+                        symbols: hit.symbols.clone(),
+                    });
+                    continue;
+                }
+            }
+        }
+
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        if content.as_bytes().iter().take(1024).any(|&b| b == 0) {
+            continue;
+        }
+        let Some((lang, imports, symbols)) = analyze_file(path, &content) else {
+            continue;
+        };
+        let lines = content.lines().count();
+        let tokens = estimate_tokens(&content);
+
+        new_cache.entries.insert(
+            abs_key,
+            CachedFile {
+                len,
+                mtime_sec: mtime,
+                lang: lang.clone(),
+                lines,
+                tokens,
+                raw_imports: imports.clone(),
+                symbols: symbols.clone(),
+            },
+        );
+
         files_out.push(FileMeta {
             file: file_key,
             repo: repo_alias.map(|s| s.to_string()),
             abs_path: path.to_path_buf(),
             lang,
-            lines: content.lines().count(),
-            tokens: estimate_tokens(&content),
+            lines,
+            tokens,
             raw_imports: imports,
             symbols,
         });
@@ -592,67 +736,6 @@ console.log("Visual audit complete -> atlas/audit-report.json + atlas/audit-scre
     Ok(script_path)
 }
 
-struct ArtifactEvent {
-    kind: ChangeKind,
-    name: String,
-    detail: String,
-}
-
-fn write_tracked_artifact(
-    out_dir: &Path,
-    filename: &str,
-    content: &str,
-    events: &mut Vec<ArtifactEvent>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let target = out_dir.join(filename);
-    let new_lines = content.lines().count();
-    let new_tok = estimate_tokens(content);
-
-    let (kind, detail) = if let Ok(existing) = fs::read_to_string(&target) {
-        if existing == content {
-            (ChangeKind::Same, format!("~{} tok", format_num(new_tok)))
-        } else {
-            let old_lines = existing.lines().count();
-            let diff = new_lines as isize - old_lines as isize;
-            let diff_str = if diff > 0 {
-                format!("+{}L", diff)
-            } else if diff < 0 {
-                format!("{}L", diff)
-            } else {
-                "±0L".to_string()
-            };
-            fs::write(&target, content)?;
-            (
-                ChangeKind::Updated,
-                format!(
-                    "({}, ~{} tok -> {})",
-                    diff_str,
-                    format_num(new_tok),
-                    collapse_home(&target)
-                ),
-            )
-        }
-    } else {
-        fs::write(&target, content)?;
-        (
-            ChangeKind::Created,
-            format!(
-                "(+{}L, ~{} tok -> {})",
-                new_lines,
-                format_num(new_tok),
-                collapse_home(&target)
-            ),
-        )
-    };
-
-    events.push(ArtifactEvent {
-        kind,
-        name: format!("atlas/{}", filename),
-        detail,
-    });
-    Ok(())
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let mut root = fs::canonicalize(&cli.path)?;
@@ -692,6 +775,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if cli.undo {
+        ui::print_banner(env!("CARGO_PKG_VERSION"), "Checkpoint Rollback");
+        if let Err(err) = checkpoint::undo_last_patch(&out_dir) {
+            ui::print_error(&err);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if cli.init_audit {
         let p = write_visual_audit_script(&out_dir)?;
         ui::print_success(&format!("Created visual audit script: {}", p.display()));
@@ -699,16 +791,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cfg = AtlasConfig::load(&root);
-    let mode_label = if cfg.is_workspace() {
+    let mode_label = if cli.audit {
+        "Loophole & Testing Auditor"
+    } else if cfg.is_workspace() {
         "Multi-Repo Workspace"
     } else {
         "Single-Repo Engine"
     };
+
     if cli.watch {
         ui::print_banner(env!("CARGO_PKG_VERSION"), "Live Change Monitor");
         watch::run_watch(&root, &out_dir, &cfg)?;
         return Ok(());
     }
+
     if !cli.init && !cli.add_repo {
         ui::print_banner(env!("CARGO_PKG_VERSION"), mode_label);
     }
@@ -717,7 +813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let has_focus = !cli.focus.is_empty() || cli.diff_focus;
 
     if let Some(patch_path) = &cli.apply {
-        match patcher::apply_patch_file(&root, &cfg, patch_path, cli.dry_run) {
+        match patcher::apply_patch_file(&root, &out_dir, &cfg, patch_path, cli.dry_run) {
             Ok(res) => {
                 let saved = res.full_rewrite_tokens.saturating_sub(res.patch_tokens);
                 let pct = saved_pct(res.patch_tokens, res.full_rewrite_tokens);
@@ -729,6 +825,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         res.patch_tokens,
                         res.full_rewrite_tokens,
                     );
+                    println!();
                     ui::print_box(
                         "PATCH RECEIPT",
                         &[
@@ -752,7 +849,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ],
                     );
 
-                    // Targeted verify
                     if let Some(cmd) = &cli.verify {
                         if !run_verify_cmd(&root, &out_dir, "custom", cmd)? {
                             verify_failed = true;
@@ -784,12 +880,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let err_p = out_dir.join("LAST_ERROR.txt");
                 let _ = fs::write(&err_p, &err);
                 ui::print_error(&err);
-                ui::log_file_change(ChangeKind::Updated, "atlas", "atlas/LAST_ERROR.txt", &format!("-> {}", collapse_home(&err_p)));
-                ui::print_output_banner("PATCH MISMATCH LOG", &collapse_home(&err_p), "(upload this file to AI)");
+                ui::log_file_change(
+                    ChangeKind::Updated,
+                    "atlas",
+                    "atlas/LAST_ERROR.txt",
+                    &format!("-> {}", collapse_home(&err_p)),
+                );
+                ui::print_output_banner(
+                    "PATCH MISMATCH LOG",
+                    &collapse_home(&err_p),
+                    "(upload this file to AI)",
+                );
                 std::process::exit(1);
             }
         }
-        if !cli.handoff && !has_focus {
+        if !cli.handoff && !has_focus && !cli.audit {
             if verify_failed {
                 std::process::exit(1);
             }
@@ -799,7 +904,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !run_verify_cmd(&root, &out_dir, "verify", cmd)? {
             verify_failed = true;
         }
-        if !cli.handoff && !has_focus {
+        if !cli.handoff && !has_focus && !cli.audit {
             if verify_failed {
                 std::process::exit(1);
             }
@@ -819,25 +924,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let mut skip_dirs: HashSet<String> = [
-        "node_modules",
-        "target",
-        ".next",
-        ".astro",
-        ".svelte-kit",
-        ".nuxt",
-        ".output",
-        ".vercel",
-        "vendor",
-        "Pods",
-        "dist",
-        "build",
-        "coverage",
-        "__pycache__",
-        ".venv",
-        "venv",
-        ".atlas",
-        "atlas",
-        ".git",
+        "node_modules", "target", ".next", ".astro", ".svelte-kit", ".nuxt", ".output",
+        ".vercel", "vendor", "Pods", "dist", "build", "coverage", "__pycache__",
+        ".venv", "venv", ".atlas", "atlas", ".git",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -847,10 +936,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let scope_set: HashSet<String> = cli.scope.iter().cloned().collect();
-    let sp = ui::spinner("Indexing AST & building dependency graph...");
+    let old_cache = if cli.no_cache {
+        ScanCache::default()
+    } else {
+        ScanCache::load(&out_dir)
+    };
+    let mut new_cache = ScanCache {
+        version: 3,
+        entries: HashMap::new(),
+    };
+    let mut cache_hits = 0usize;
 
+    let sp = ui::spinner("Indexing polyglot AST & dependency graph...");
     let mut files: Vec<FileMeta> = Vec::new();
     let mut pkg_entries: HashMap<String, String> = HashMap::new();
+    let mut ts_aliases: Vec<TsAlias> = Vec::new();
 
     if cfg.is_workspace() {
         for (alias, rc) in &cfg.repos {
@@ -863,8 +963,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &repo_root,
                     Some(alias.as_str()),
                     &skip_dirs,
+                    !cli.no_cache,
+                    &old_cache,
+                    &mut new_cache,
+                    &mut cache_hits,
                     &mut files,
                     &mut pkg_entries,
+                    &mut ts_aliases,
                 );
             } else {
                 sp.suspend(|| {
@@ -877,19 +982,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else {
-        scan_directory(&root, None, &skip_dirs, &mut files, &mut pkg_entries);
+        scan_directory(
+            &root,
+            None,
+            &skip_dirs,
+            !cli.no_cache,
+            &old_cache,
+            &mut new_cache,
+            &mut cache_hits,
+            &mut files,
+            &mut pkg_entries,
+            &mut ts_aliases,
+        );
     }
 
+    new_cache.save(&out_dir);
     files.sort_by(|a, b| a.file.cmp(&b.file));
     let total_repo_tokens: usize = files.iter().map(|f| f.tokens).sum();
     let all_files_set: HashSet<String> = files.iter().map(|f| f.file.clone()).collect();
-    let meta_map: HashMap<String, &FileMeta> =
-        files.iter().map(|f| (f.file.clone(), f)).collect();
-
-    let mut artifact_events: Vec<ArtifactEvent> = Vec::new();
-    let project_tree = build_project_tree(&project_name, &cfg, &files, total_repo_tokens);
-    let tree_tokens = estimate_tokens(&project_tree);
-    write_tracked_artifact(&out_dir, "PROJECT_TREE.txt", &project_tree, &mut artifact_events)?;
+    let meta_map: HashMap<String, &FileMeta> = files.iter().map(|f| (f.file.clone(), f)).collect();
 
     let mut graph = DiGraph::<String, ()>::new();
     let mut idx_map: HashMap<String, NodeIndex> = HashMap::new();
@@ -902,9 +1013,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for f in &files {
         let u = idx_map[&f.file];
         for spec in &f.raw_imports {
-            if let Some(target) =
-                resolve_import(&f.file, &f.lang, spec, &all_files_set, &pkg_entries)
-            {
+            if let Some(target) = resolve_import(
+                &f.file,
+                &f.lang,
+                spec,
+                &all_files_set,
+                &pkg_entries,
+                &ts_aliases,
+            ) {
                 if target != f.file {
                     let v = idx_map[&target];
                     if !graph.contains_edge(u, v) {
@@ -925,6 +1041,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|scc| scc.into_iter().map(|i| graph[i].clone()).collect())
         .collect();
 
+    // If --audit requested, run Deep Loophole Auditor directly on the built graph
+    if cli.audit {
+        sp.finish_and_clear();
+        let audit_refs: Vec<AuditFileRef<'_>> = files
+            .iter()
+            .map(|f| {
+                let incoming = graph
+                    .neighbors_directed(idx_map[&f.file], Direction::Incoming)
+                    .count();
+                AuditFileRef {
+                    file: f.file.as_str(),
+                    repo: f.repo.as_deref(),
+                    abs_path: f.abs_path.as_path(),
+                    lang: f.lang.as_str(),
+                    lines: f.lines,
+                    raw_imports: f.raw_imports.as_slice(),
+                    incoming_callers: incoming,
+                }
+            })
+            .collect();
+        let crit = audit::run_audit(
+            &root,
+            &out_dir,
+            &cfg,
+            &audit_refs,
+            &all_files_set,
+            &pkg_entries,
+            &ts_aliases,
+            &cycles,
+            cli.runtime,
+            cli.url.as_deref(),
+        )?;
+        if crit > 0 || verify_failed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let mut artifact_events: Vec<ArtifactEvent> = Vec::new();
+    let project_tree = build_project_tree(&project_name, &cfg, &files, total_repo_tokens);
+    let tree_tokens = estimate_tokens(&project_tree);
+    write_tracked_artifact(&out_dir, "PROJECT_TREE.txt", &project_tree, &mut artifact_events)?;
+
     let mut hubs: Vec<(&str, usize)> = files
         .iter()
         .map(|f| {
@@ -937,7 +1096,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     hubs.sort_by(|a, b| b.1.cmp(&a.1));
 
-    // Write WORKSPACE_MAP.md for multi-repo workspaces
     let mut workspace_map_tokens: Option<usize> = None;
     if cfg.is_workspace() {
         let mut wm = format!(
@@ -1017,7 +1175,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         edges: edges_out,
     };
     let graph_json_str = serde_json::to_string_pretty(&json_out)?;
-    write_tracked_artifact(&out_dir, "DEPENDENCY_GRAPH.json", &graph_json_str, &mut artifact_events)?;
+    write_tracked_artifact(
+        &out_dir,
+        "DEPENDENCY_GRAPH.json",
+        &graph_json_str,
+        &mut artifact_events,
+    )?;
 
     let mut md_body = String::new();
     if !cfg.rules.is_empty() {
@@ -1110,7 +1273,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let atlas_tokens = estimate_tokens(&md);
     write_tracked_artifact(&out_dir, "CODEBASE_ATLAS.md", &md, &mut artifact_events)?;
 
-    // Build focus targets
     let mut focus_targets: Vec<FocusSpec> = Vec::new();
     let fallback_lines = if cli.focus.len() == 1 && !cli.diff_focus {
         cli.lines.as_deref()
@@ -1159,7 +1321,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut focus_tokens: Option<usize> = None;
 
     if !focus_targets.is_empty() {
-        let target_set: HashSet<String> = focus_targets.iter().map(|t| t.file_key.clone()).collect();
+        let target_set: HashSet<String> =
+            focus_targets.iter().map(|t| t.file_key.clone()).collect();
         let mut slice_body = String::new();
         let mut upstream_deps: BTreeMap<String, ()> = BTreeMap::new();
         let mut direct_callers: BTreeMap<String, ()> = BTreeMap::new();
@@ -1175,7 +1338,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for spec in &focus_targets {
             let Some(&target_idx) = idx_map.get(&spec.file_key) else {
                 sp.suspend(|| {
-                    ui::print_warn(&format!("Focus target not in indexed graph: {}", spec.file_key));
+                    ui::print_warn(&format!(
+                        "Focus target not in indexed graph: {}",
+                        spec.file_key
+                    ));
                 });
                 continue;
             };
@@ -1219,7 +1385,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                 }
             } else {
-                (format!("`{}` ({} lines)", spec.file_key, total_lines), full_code)
+                (
+                    format!("`{}` ({} lines)", spec.file_key, total_lines),
+                    full_code,
+                )
             };
 
             let chunk_tok = estimate_tokens(&code_body);
@@ -1310,7 +1479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut h_body = String::new();
         h_body.push_str("## COMPACT AI DRIVER PROTOCOL\n");
         h_body.push_str("- Never rewrite full files. Output 1–3 file surgical patches in ONE bash block targeting `atlas/PATCH.md` + `code-atlas --apply atlas/PATCH.md`.\n");
-        h_body.push_str("- Use `--skeleton` first for files > 200L, then `#Symbol` or `:START-END`. Never patch `readonly` repos.\n\n");
+        h_body.push_str("- Use `--skeleton` first for files > 200L, then `#Symbol` or `:START-END`. Use `--audit` for loopholes, `--undo` to rollback. Never patch `readonly` repos.\n\n");
 
         if !cfg.rules.is_empty() {
             h_body.push_str("## LOCKED RULES\n");
@@ -1389,6 +1558,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total_repo_tokens,
     );
 
+    ui::print_section(&format!(
+        "Live Atlas Updates ({}/{} cached)",
+        cache_hits,
+        files.len()
+    ));
+    let mut unchanged_cnt = 0usize;
+    for ev in &artifact_events {
+        if ev.kind == ChangeKind::Same {
+            unchanged_cnt += 1;
+        } else {
+            ui::log_file_change(ev.kind, "atlas", &ev.name, &ev.detail);
+        }
+    }
+    if unchanged_cnt > 0 {
+        ui::print_info(&format!("{} atlas file(s) unchanged", unchanged_cnt));
+    }
+    println!();
+
     let mut receipt = vec![
         format!(
             "Workspace:        {} ({} files, {} links)",
@@ -1438,27 +1625,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     receipt.push(format!("Output dir:       {}", collapse_home(&out_dir)));
 
-    ui::print_section("Live Atlas Updates");
-    let mut unchanged_cnt = 0usize;
-    for ev in &artifact_events {
-        if ev.kind == ChangeKind::Same {
-            unchanged_cnt += 1;
-        } else {
-            ui::log_file_change(ev.kind, "atlas", &ev.name, &ev.detail);
-        }
-    }
-    if unchanged_cnt > 0 {
-        ui::print_info(&format!("{} atlas file(s) unchanged", unchanged_cnt));
-    }
-    println!();
-
     ui::print_box("TOKEN RECEIPT", &receipt);
 
     let primary_dest = out_dir.join(primary_artifact.trim_start_matches("atlas/"));
     ui::print_output_banner(
         "OUTPUT READY FOR AI",
         &collapse_home(&primary_dest),
-        &format!("(~{} tok | mode: {})", format_num(primary_tokens), primary_mode),
+        &format!(
+            "(~{} tok | mode: {})",
+            format_num(primary_tokens),
+            primary_mode
+        ),
     );
 
     if let Some(check_tok) = handoff_tokens.or(focus_tokens) {

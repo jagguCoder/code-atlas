@@ -1,14 +1,22 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use tree_sitter::{Node, Parser as TsParser};
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SymbolSpan {
     pub name: String,
     pub signature: String,
     pub start_line: usize,
     pub end_line: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TsAlias {
+    pub repo: Option<String>,
+    pub prefix: String,
+    pub target: String,
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -28,6 +36,65 @@ fn normalize_path(path: &Path) -> String {
         }
     }
     parts.join("/")
+}
+
+fn strip_jsonc_comments(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn load_tsconfig_aliases(scan_root: &Path, repo_alias: Option<&str>) -> Vec<TsAlias> {
+    let mut aliases = Vec::new();
+    for fname in ["tsconfig.json", "jsconfig.json"] {
+        let p = scan_root.join(fname);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let cleaned = strip_jsonc_comments(&raw);
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+            continue;
+        };
+        let base_url = val
+            .pointer("/compilerOptions/baseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".");
+        let Some(paths_obj) = val
+            .pointer("/compilerOptions/paths")
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+
+        for (k, v) in paths_obj {
+            let prefix = k.trim_end_matches('*').to_string();
+            let Some(first_target) = v
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|s| s.as_str())
+            else {
+                continue;
+            };
+            let clean_t = first_target.trim_end_matches('*');
+            let joined = normalize_path(&Path::new(base_url).join(clean_t));
+            if !prefix.is_empty() {
+                aliases.push(TsAlias {
+                    repo: repo_alias.map(|s| s.to_string()),
+                    prefix,
+                    target: joined,
+                });
+            }
+        }
+        break;
+    }
+    aliases
 }
 
 pub fn should_index_file(path: &Path) -> bool {
@@ -388,7 +455,6 @@ fn analyze_component_or_html(
                 }
             }
         }
-
         i += 1;
     }
 
@@ -405,11 +471,7 @@ fn analyze_component_or_html(
     }
 }
 
-fn analyze_markdown_or_mdx(
-    content: &str,
-    imports: &mut Vec<String>,
-    symbols: &mut Vec<SymbolSpan>,
-) {
+fn analyze_markdown_or_mdx(content: &str, imports: &mut Vec<String>, symbols: &mut Vec<SymbolSpan>) {
     let lines: Vec<&str> = content.lines().collect();
     let mut headings: Vec<(usize, usize, String, String)> = Vec::new();
     let mut in_fence = false;
@@ -649,30 +711,6 @@ fn analyze_polyglot_code(
                     }
                 }
             }
-            if sym_name.is_none()
-                && matches!(lang, "c" | "cpp" | "java" | "csharp" | "dart")
-                && t.contains('(')
-                && (t.ends_with('{') || t.ends_with(')'))
-                && !t.starts_with("if")
-                && !t.starts_with("for")
-                && !t.starts_with("while")
-                && !t.starts_with("switch")
-                && !t.starts_with("catch")
-                && !t.starts_with("return")
-                && !t.contains('=')
-            {
-                if let Some(before_paren) = t.split('(').next() {
-                    let tokens: Vec<&str> = before_paren.split_whitespace().collect();
-                    if tokens.len() >= 2 {
-                        if let Some(last) = tokens.last() {
-                            let name = first_ident(last);
-                            if name != "item" {
-                                sym_name = Some(name);
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         if let Some(name) = sym_name {
@@ -846,8 +884,10 @@ pub fn resolve_import(
     spec: &str,
     all_files: &HashSet<String>,
     pkg_entries: &HashMap<String, String>,
+    ts_aliases: &[TsAlias],
 ) -> Option<String> {
-    if let Some(entry_key) = pkg_entries.get(spec) {
+    let clean_spec = spec.split('?').next().unwrap_or(spec);
+    if let Some(entry_key) = pkg_entries.get(clean_spec) {
         if all_files.contains(entry_key) {
             return Some(entry_key.clone());
         }
@@ -866,7 +906,7 @@ pub fn resolve_import(
     };
 
     if lang == "rust" {
-        if let Some(m) = spec.strip_prefix("mod:") {
+        if let Some(m) = clean_spec.strip_prefix("mod:") {
             for cand_rel in [
                 normalize_path(&parent.join(format!("{}.rs", m))),
                 normalize_path(&parent.join(format!("{}/mod.rs", m))),
@@ -876,7 +916,7 @@ pub fn resolve_import(
                     return Some(q);
                 }
             }
-        } else if let Some(rest) = spec.strip_prefix("crate::") {
+        } else if let Some(rest) = clean_spec.strip_prefix("crate::") {
             let first_mod = rest.split("::").next().unwrap_or("");
             for cand_rel in [
                 format!("src/{}.rs", first_mod),
@@ -893,10 +933,10 @@ pub fn resolve_import(
 
     if matches!(lang, "c" | "cpp") {
         for base in [
-            normalize_path(&parent.join(spec)),
-            normalize_path(&Path::new("src").join(spec)),
-            normalize_path(&Path::new("include").join(spec)),
-            normalize_path(Path::new(spec)),
+            normalize_path(&parent.join(clean_spec)),
+            normalize_path(&Path::new("src").join(clean_spec)),
+            normalize_path(&Path::new("include").join(clean_spec)),
+            normalize_path(Path::new(clean_spec)),
         ] {
             let q = qualify(base);
             if all_files.contains(&q) {
@@ -907,8 +947,8 @@ pub fn resolve_import(
     }
 
     if lang == "python" {
-        let dots = spec.chars().take_while(|&c| c == '.').count();
-        let rest = &spec[dots..];
+        let dots = clean_spec.chars().take_while(|&c| c == '.').count();
+        let rest = &clean_spec[dots..];
         let base_dir = if dots > 0 {
             let mut p = parent.to_path_buf();
             for _ in 1..dots {
@@ -934,19 +974,28 @@ pub fn resolve_import(
     }
 
     let mut bases: Vec<String> = Vec::new();
-    if spec.starts_with('.') {
-        bases.push(normalize_path(&parent.join(spec)));
-    } else if let Some(stripped) = spec
+    for al in ts_aliases {
+        if al.repo.as_deref() == repo_prefix {
+            if let Some(rest) = clean_spec.strip_prefix(&al.prefix) {
+                bases.push(normalize_path(&Path::new(&al.target).join(rest)));
+            }
+        }
+    }
+    if clean_spec.starts_with('.') {
+        bases.push(normalize_path(&parent.join(clean_spec)));
+    } else if let Some(stripped) = clean_spec
         .strip_prefix("@/")
-        .or_else(|| spec.strip_prefix("~/"))
-        .or_else(|| spec.strip_prefix('/'))
+        .or_else(|| clean_spec.strip_prefix("~/"))
+        .or_else(|| clean_spec.strip_prefix('/'))
     {
         bases.push(normalize_path(Path::new(stripped)));
         bases.push(normalize_path(&Path::new("src").join(stripped)));
     } else if matches!(lang, "php" | "html" | "htm" | "css" | "scss") {
-        bases.push(normalize_path(&parent.join(spec)));
-        bases.push(normalize_path(Path::new(spec)));
-    } else {
+        bases.push(normalize_path(&parent.join(clean_spec)));
+        bases.push(normalize_path(Path::new(clean_spec)));
+    }
+
+    if bases.is_empty() {
         return None;
     }
 
