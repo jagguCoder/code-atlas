@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct DiscoveredProject {
     pub name: String,
-    pub path: PathBuf,
     pub display_path: String,
     pub stack: String,
     pub suggested_verify: Option<String>,
@@ -122,13 +121,11 @@ pub fn discover_projects(scan_root: &Path, max_depth: usize, filter: &str) -> Ve
                 if matches {
                     found.push(DiscoveredProject {
                         name,
-                        path: dir.clone(),
                         display_path,
                         stack,
                         suggested_verify: verify,
                     });
                 }
-                // Stop diving into already-detected repo roots to keep list clean
                 continue;
             }
         }
@@ -145,7 +142,6 @@ pub fn discover_projects(scan_root: &Path, max_depth: usize, filter: &str) -> Ve
             if !path.is_dir() {
                 continue;
             }
-            // Skip symlinks to avoid loops
             if entry.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
                 continue;
             }
@@ -176,10 +172,18 @@ fn ensure_gitignore(root: &Path) {
     }
 }
 
+enum PickerStep {
+    ScanLocation,
+    Filter,
+    MultiPick,
+    Configure { idx: usize, field: u8 },
+}
+
+/// Returns Ok(None) if the user pressed Back from the first step.
 fn select_repos_interactive(
     theme: &ColorfulTheme,
     current_root: &Path,
-) -> Result<Vec<(String, RepoConfig)>, Box<dyn std::error::Error>> {
+) -> Result<Option<Vec<(String, RepoConfig)>>, Box<dyn std::error::Error>> {
     let desktop = dirs::home_dir()
         .map(|h| h.join("Desktop"))
         .unwrap_or_else(|| current_root.to_path_buf());
@@ -189,127 +193,274 @@ fn select_repos_interactive(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| current_root.to_path_buf());
 
-    let scan_choices = vec![
-        format!("Desktop ({})", collapse_home(&desktop)),
-        format!("Parent folder ({})", collapse_home(&parent)),
-        format!("Home directory ({}) [depth 3]", collapse_home(&home)),
-        "Custom folder path...".to_string(),
-    ];
+    let mut scan_root = desktop.clone();
+    let mut max_depth: usize = 3;
+    let mut filter = String::new();
+    let mut discovered: Vec<DiscoveredProject> = Vec::new();
+    let mut picked_paths: HashSet<String> = HashSet::new();
+    let mut picked_projects: Vec<DiscoveredProject> = Vec::new();
+    let mut configured: Vec<Option<(String, RepoConfig)>> = Vec::new();
+    let mut step = PickerStep::ScanLocation;
 
-    let choice = Select::with_theme(theme)
-        .with_prompt("System mein kahan folders scan karein?")
-        .default(0)
-        .items(&scan_choices)
-        .interact()?;
+    loop {
+        match step {
+            PickerStep::ScanLocation => {
+                let scan_choices = vec![
+                    format!("Desktop ({})", collapse_home(&desktop)),
+                    format!("Parent folder ({})", collapse_home(&parent)),
+                    format!("Home directory ({}) [depth 3]", collapse_home(&home)),
+                    "Custom folder path...".to_string(),
+                    "← Back".to_string(),
+                ];
 
-    let (scan_root, max_depth) = match choice {
-        0 => (desktop, 3),
-        1 => (parent, 3),
-        2 => (home, 3),
-        _ => {
-            let raw: String = Input::with_theme(theme)
-                .with_prompt("Scan root path (e.g. ~/Projects)")
-                .default(collapse_home(current_root))
-                .interact_text()?;
-            (expand_tilde(raw.trim()), 4)
-        }
-    };
+                let choice = Select::with_theme(theme)
+                    .with_prompt("System mein kahan folders scan karein? (Esc = back)")
+                    .default(0)
+                    .items(&scan_choices)
+                    .interact_opt()?;
 
-    let filter: String = Input::with_theme(theme)
-        .with_prompt("Quick name filter (optional — e.g. 'flux', Enter for all)")
-        .allow_empty(true)
-        .interact_text()?;
-
-    let sp = ui::spinner(&format!("Scanning {} for projects...", collapse_home(&scan_root)));
-    let discovered = discover_projects(&scan_root, max_depth, &filter);
-    sp.finish_and_clear();
-
-    if discovered.is_empty() {
-        ui::print_warn(&format!(
-            "No project folders found in {} (filter: '{}').",
-            collapse_home(&scan_root),
-            filter
-        ));
-        return Ok(Vec::new());
-    }
-
-    ui::print_success(&format!(
-        "Found {} project folder(s) in {}",
-        discovered.len(),
-        collapse_home(&scan_root)
-    ));
-
-    let display_items: Vec<String> = discovered
-        .iter()
-        .map(|p| format!("{:<22} {:<10}  {}", p.name, format!("[{}]", p.stack), p.display_path))
-        .collect();
-
-    let picked_indices = MultiSelect::with_theme(theme)
-        .with_prompt("Space se folders select karein, Enter se confirm karein")
-        .items(&display_items)
-        .max_length(14)
-        .interact()?;
-
-    if picked_indices.is_empty() {
-        ui::print_warn("Koi folder select nahi kiya gaya.");
-        return Ok(Vec::new());
-    }
-
-    let mut repos: Vec<(String, RepoConfig)> = Vec::new();
-    ui::print_section("Configure Selected Folders (Alias & Role)");
-
-    for idx in picked_indices {
-        let proj = &discovered[idx];
-        println!();
-        ui::print_info(&format!("Folder: {} ({})", proj.display_path, proj.stack));
-
-        let alias: String = Input::with_theme(theme)
-            .with_prompt("Short alias")
-            .default(proj.name.clone())
-            .interact_text()?;
-
-        let role_choice = Select::with_theme(theme)
-            .with_prompt(&format!("Role for '{}'", alias))
-            .default(0)
-            .items(&[
-                "editable  (AI can read + patch this folder)",
-                "readonly  (live/reference only — patches BLOCKED)",
-            ])
-            .interact()?;
-        let role = if role_choice == 1 {
-            RepoRole::Readonly
-        } else {
-            RepoRole::Editable
-        };
-
-        let verify_default = proj.suggested_verify.clone().unwrap_or_default();
-        let verify_cmd = if role == RepoRole::Editable {
-            let v: String = Input::with_theme(theme)
-                .with_prompt("Verify command (Enter to skip)")
-                .default(verify_default)
-                .allow_empty(true)
-                .interact_text()?;
-            if v.trim().is_empty() {
-                None
-            } else {
-                Some(v.trim().to_string())
+                match choice {
+                    None | Some(4) => return Ok(None),
+                    Some(0) => {
+                        scan_root = desktop.clone();
+                        max_depth = 3;
+                        step = PickerStep::Filter;
+                    }
+                    Some(1) => {
+                        scan_root = parent.clone();
+                        max_depth = 3;
+                        step = PickerStep::Filter;
+                    }
+                    Some(2) => {
+                        scan_root = home.clone();
+                        max_depth = 3;
+                        step = PickerStep::Filter;
+                    }
+                    Some(3) => {
+                        let raw: String = Input::with_theme(theme)
+                            .with_prompt("Scan root path (e.g. ~/Projects | '..' = back)")
+                            .default(collapse_home(&scan_root))
+                            .interact_text()?;
+                        if raw.trim() == ".." {
+                            continue;
+                        }
+                        scan_root = expand_tilde(raw.trim());
+                        max_depth = 4;
+                        step = PickerStep::Filter;
+                    }
+                    _ => {}
+                }
             }
-        } else {
-            None
-        };
 
-        repos.push((
-            alias.trim().to_string(),
-            RepoConfig {
-                path: proj.display_path.clone(),
-                role,
-                stack: Some(proj.stack.clone()),
-                verify_cmd,
-            },
-        ));
+            PickerStep::Filter => {
+                let raw: String = Input::with_theme(theme)
+                    .with_prompt("Quick name filter (e.g. 'flux', Enter = all, '..' = back)")
+                    .default(filter.clone())
+                    .allow_empty(true)
+                    .interact_text()?;
+
+                if raw.trim() == ".." {
+                    step = PickerStep::ScanLocation;
+                    continue;
+                }
+                filter = raw.trim().to_string();
+
+                let sp = ui::spinner(&format!(
+                    "Scanning {} for projects...",
+                    collapse_home(&scan_root)
+                ));
+                discovered = discover_projects(&scan_root, max_depth, &filter);
+                sp.finish_and_clear();
+
+                if discovered.is_empty() {
+                    ui::print_warn(&format!(
+                        "Koi project folder nahi mila in {} (filter: '{}'). Dobara try karein ya '..' se back jayein.",
+                        collapse_home(&scan_root),
+                        filter
+                    ));
+                    continue;
+                }
+
+                ui::print_success(&format!(
+                    "Found {} project folder(s) in {}",
+                    discovered.len(),
+                    collapse_home(&scan_root)
+                ));
+                step = PickerStep::MultiPick;
+            }
+
+            PickerStep::MultiPick => {
+                let display_items: Vec<String> = discovered
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{:<22} {:<10}  {}",
+                            p.name,
+                            format!("[{}]", p.stack),
+                            p.display_path
+                        )
+                    })
+                    .collect();
+                let preselected: Vec<bool> = discovered
+                    .iter()
+                    .map(|p| picked_paths.contains(&p.display_path))
+                    .collect();
+
+                let res = MultiSelect::with_theme(theme)
+                    .with_prompt("Space = select, Enter = confirm, Esc = back")
+                    .items(&display_items)
+                    .defaults(&preselected)
+                    .max_length(14)
+                    .interact_opt()?;
+
+                let Some(indices) = res else {
+                    step = PickerStep::Filter;
+                    continue;
+                };
+
+                if indices.is_empty() {
+                    ui::print_warn("Kam se kam 1 folder select karein (Space se tick, Esc se back).");
+                    continue;
+                }
+
+                picked_paths = indices
+                    .iter()
+                    .map(|&i| discovered[i].display_path.clone())
+                    .collect();
+                picked_projects = indices.iter().map(|&i| discovered[i].clone()).collect();
+                configured = vec![None; picked_projects.len()];
+                ui::print_section("Configure Selected Folders (type '..' or press Esc to go back)");
+                step = PickerStep::Configure { idx: 0, field: 0 };
+            }
+
+            PickerStep::Configure { idx, field } => {
+                if idx >= picked_projects.len() {
+                    let out: Vec<(String, RepoConfig)> =
+                        configured.into_iter().flatten().collect();
+                    return Ok(Some(out));
+                }
+
+                let proj = &picked_projects[idx];
+                let existing = configured[idx].clone();
+
+                match field {
+                    0 => {
+                        println!();
+                        ui::print_info(&format!(
+                            "[{}/{}] Folder: {} ({})",
+                            idx + 1,
+                            picked_projects.len(),
+                            proj.display_path,
+                            proj.stack
+                        ));
+                        let default_alias = existing
+                            .as_ref()
+                            .map(|(a, _)| a.clone())
+                            .unwrap_or_else(|| proj.name.clone());
+
+                        let alias: String = Input::with_theme(theme)
+                            .with_prompt("Short alias ('..' = back)")
+                            .default(default_alias)
+                            .interact_text()?;
+
+                        if alias.trim() == ".." {
+                            if idx == 0 {
+                                step = PickerStep::MultiPick;
+                            } else {
+                                step = PickerStep::Configure {
+                                    idx: idx - 1,
+                                    field: 0,
+                                };
+                            }
+                            continue;
+                        }
+
+                        let prev_rc = existing.map(|(_, rc)| rc).unwrap_or(RepoConfig {
+                            path: proj.display_path.clone(),
+                            role: RepoRole::Editable,
+                            stack: Some(proj.stack.clone()),
+                            verify_cmd: proj.suggested_verify.clone(),
+                        });
+                        configured[idx] = Some((alias.trim().to_string(), prev_rc));
+                        step = PickerStep::Configure { idx, field: 1 };
+                    }
+                    1 => {
+                        let (alias, mut rc) = configured[idx].clone().unwrap();
+                        let default_role = if rc.role == RepoRole::Readonly { 1 } else { 0 };
+                        let role_choice = Select::with_theme(theme)
+                            .with_prompt(&format!("Role for '{}' (Esc = back)", alias))
+                            .default(default_role)
+                            .items(&[
+                                "editable  (AI can read + patch this folder)",
+                                "readonly  (live/reference only — patches BLOCKED)",
+                                "← Back",
+                            ])
+                            .interact_opt()?;
+
+                        match role_choice {
+                            None | Some(2) => {
+                                step = PickerStep::Configure { idx, field: 0 };
+                            }
+                            Some(1) => {
+                                rc.role = RepoRole::Readonly;
+                                rc.verify_cmd = None;
+                                configured[idx] = Some((alias, rc));
+                                step = PickerStep::Configure {
+                                    idx: idx + 1,
+                                    field: 0,
+                                };
+                            }
+                            Some(0) => {
+                                rc.role = RepoRole::Editable;
+                                configured[idx] = Some((alias, rc));
+                                step = PickerStep::Configure { idx, field: 2 };
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {
+                        let (alias, mut rc) = configured[idx].clone().unwrap();
+                        let verify_default = rc
+                            .verify_cmd
+                            .clone()
+                            .or_else(|| proj.suggested_verify.clone())
+                            .unwrap_or_default();
+
+                        let v: String = Input::with_theme(theme)
+                            .with_prompt("Verify command (Enter = skip, '..' = back)")
+                            .default(verify_default)
+                            .allow_empty(true)
+                            .interact_text()?;
+
+                        if v.trim() == ".." {
+                            step = PickerStep::Configure { idx, field: 1 };
+                            continue;
+                        }
+
+                        rc.verify_cmd = if v.trim().is_empty() {
+                            None
+                        } else {
+                            Some(v.trim().to_string())
+                        };
+                        configured[idx] = Some((alias, rc));
+                        step = PickerStep::Configure {
+                            idx: idx + 1,
+                            field: 0,
+                        };
+                    }
+                }
+            }
+        }
     }
+}
 
-    Ok(repos)
+enum InitStep {
+    Mode,
+    SingleName,
+    SingleVerify,
+    WorkspaceName,
+    WorkspacePickRepos,
+    WorkspaceHub,
 }
 
 pub fn run_init_wizard(
@@ -318,165 +469,233 @@ pub fn run_init_wizard(
     ai_guide_content: &str,
 ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     ui::print_banner(env!("CARGO_PKG_VERSION"), "Interactive Setup Wizard");
+    ui::print_info("Tip: Press Esc on menus or type '..' on inputs anytime to go back.");
     let theme = ColorfulTheme::default();
 
-    let mode = Select::with_theme(&theme)
-        .with_prompt("Setup mode select karein")
-        .default(0)
-        .items(&[
-            "Single-Folder Project         (current directory)",
-            "Multi-Folder Product Workspace (scan system & select multiple repos)",
-        ])
-        .interact()?;
+    let mut single_name = current_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("my-project")
+        .to_string();
+    let mut single_verify = detect_project_stack(current_root)
+        .and_then(|(_, v)| v)
+        .unwrap_or_else(|| "npm run build".to_string());
 
-    if mode == 0 {
-        let default_name = current_root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("my-project")
-            .to_string();
-        let detected_verify = detect_project_stack(current_root)
-            .and_then(|(_, v)| v)
-            .unwrap_or_else(|| "npm run build".to_string());
+    let mut ws_name = "my-product-workspace".to_string();
+    let mut ws_selected: Vec<(String, RepoConfig)> = Vec::new();
+    let mut step = InitStep::Mode;
 
-        let project: String = Input::with_theme(&theme)
-            .with_prompt("Project name")
-            .default(default_name)
-            .interact_text()?;
-        let verify: String = Input::with_theme(&theme)
-            .with_prompt("Verify command (Enter to skip)")
-            .default(detected_verify)
-            .allow_empty(true)
-            .interact_text()?;
+    loop {
+        match step {
+            InitStep::Mode => {
+                let mode = Select::with_theme(&theme)
+                    .with_prompt("Setup mode select karein (Esc = cancel)")
+                    .default(0)
+                    .items(&[
+                        "Single-Folder Project          (current directory)",
+                        "Multi-Folder Product Workspace (scan system & select multiple repos)",
+                        "✕ Exit",
+                    ])
+                    .interact_opt()?;
 
-        let cfg = AtlasConfig {
-            mode: Some("single".to_string()),
-            project: Some(project.trim().to_string()),
-            verify_cmd: if verify.trim().is_empty() {
-                None
-            } else {
-                Some(verify.trim().to_string())
-            },
-            repos: BTreeMap::new(),
-            rules: vec![
-                "Use --skeleton before requesting files > 200 lines".to_string(),
-                "Output surgical SEARCH/REPLACE blocks in ONE bash command targeting atlas/PATCH.md".to_string(),
-            ],
-            ignore: vec!["legacy".to_string(), "tmp".to_string()],
-        };
+                match mode {
+                    None | Some(2) => {
+                        ui::print_info("Setup cancelled.");
+                        return Ok(None);
+                    }
+                    Some(0) => step = InitStep::SingleName,
+                    Some(1) => step = InitStep::WorkspaceName,
+                    _ => {}
+                }
+            }
 
-        let out_dir = if out_rel.is_absolute() {
-            out_rel.to_path_buf()
-        } else {
-            current_root.join(out_rel)
-        };
-        fs::create_dir_all(&out_dir)?;
-        cfg.save(current_root)?;
-        fs::write(out_dir.join("AI_GUIDE.md"), ai_guide_content)?;
-        ensure_gitignore(current_root);
-        ui::print_success(&format!("Initialized Single-Folder project in {}", collapse_home(current_root)));
-        return Ok(Some(current_root.to_path_buf()));
-    }
+            InitStep::SingleName => {
+                let raw: String = Input::with_theme(&theme)
+                    .with_prompt("Project name ('..' = back)")
+                    .default(single_name.clone())
+                    .interact_text()?;
+                if raw.trim() == ".." {
+                    step = InitStep::Mode;
+                    continue;
+                }
+                single_name = raw.trim().to_string();
+                step = InitStep::SingleVerify;
+            }
 
-    // Multi-Folder Workspace Mode
-    let ws_name: String = Input::with_theme(&theme)
-        .with_prompt("Product / Workspace name (e.g. fluxfx-suite)")
-        .default("my-product-workspace".to_string())
-        .interact_text()?;
+            InitStep::SingleVerify => {
+                let raw: String = Input::with_theme(&theme)
+                    .with_prompt("Verify command (Enter = skip, '..' = back)")
+                    .default(single_verify.clone())
+                    .allow_empty(true)
+                    .interact_text()?;
+                if raw.trim() == ".." {
+                    step = InitStep::SingleName;
+                    continue;
+                }
+                single_verify = raw.trim().to_string();
 
-    let selected = select_repos_interactive(&theme, current_root)?;
-    if selected.is_empty() {
-        return Ok(None);
-    }
+                let cfg = AtlasConfig {
+                    mode: Some("single".to_string()),
+                    project: Some(single_name.clone()),
+                    verify_cmd: if single_verify.is_empty() {
+                        None
+                    } else {
+                        Some(single_verify.clone())
+                    },
+                    repos: BTreeMap::new(),
+                    rules: vec![
+                        "Use --skeleton before requesting files > 200 lines".to_string(),
+                        "Output surgical SEARCH/REPLACE blocks in ONE bash command targeting atlas/PATCH.md".to_string(),
+                    ],
+                    ignore: vec!["legacy".to_string(), "tmp".to_string()],
+                };
 
-    let default_hub = dirs::home_dir()
-        .map(|h| h.join("Desktop").join(format!("{}-atlas", ws_name.trim())))
-        .unwrap_or_else(|| current_root.join(format!("{}-atlas", ws_name.trim())));
+                let out_dir = if out_rel.is_absolute() {
+                    out_rel.to_path_buf()
+                } else {
+                    current_root.join(out_rel)
+                };
+                fs::create_dir_all(&out_dir)?;
+                cfg.save(current_root)?;
+                fs::write(out_dir.join("AI_GUIDE.md"), ai_guide_content)?;
+                ensure_gitignore(current_root);
+                ui::print_success(&format!(
+                    "Initialized Single-Folder project in {}",
+                    collapse_home(current_root)
+                ));
+                return Ok(Some(current_root.to_path_buf()));
+            }
 
-    let hub_choices = vec![
-        format!("Create dedicated hub folder ({})", collapse_home(&default_hub)),
-        format!("Use current folder ({})", collapse_home(current_root)),
-        "Custom hub folder path...".to_string(),
-    ];
+            InitStep::WorkspaceName => {
+                let raw: String = Input::with_theme(&theme)
+                    .with_prompt("Product / Workspace name (e.g. fluxfx-suite | '..' = back)")
+                    .default(ws_name.clone())
+                    .interact_text()?;
+                if raw.trim() == ".." {
+                    step = InitStep::Mode;
+                    continue;
+                }
+                ws_name = raw.trim().to_string();
+                step = InitStep::WorkspacePickRepos;
+            }
 
-    let hub_pick = Select::with_theme(&theme)
-        .with_prompt("Workspace hub (.atlas.json + visible atlas/) kahan save karein?")
-        .default(0)
-        .items(&hub_choices)
-        .interact()?;
+            InitStep::WorkspacePickRepos => {
+                match select_repos_interactive(&theme, current_root)? {
+                    Some(repos) if !repos.is_empty() => {
+                        ws_selected = repos;
+                        step = InitStep::WorkspaceHub;
+                    }
+                    _ => {
+                        step = InitStep::WorkspaceName;
+                    }
+                }
+            }
 
-    let hub_root = match hub_pick {
-        0 => default_hub,
-        1 => current_root.to_path_buf(),
-        _ => {
-            let custom: String = Input::with_theme(&theme)
-                .with_prompt("Hub folder path")
-                .default(collapse_home(&default_hub))
-                .interact_text()?;
-            expand_tilde(custom.trim())
+            InitStep::WorkspaceHub => {
+                let default_hub = dirs::home_dir()
+                    .map(|h| h.join("Desktop").join(format!("{}-atlas", ws_name)))
+                    .unwrap_or_else(|| current_root.join(format!("{}-atlas", ws_name)));
+
+                let hub_choices = vec![
+                    format!("Create dedicated hub folder ({})", collapse_home(&default_hub)),
+                    format!("Use current folder ({})", collapse_home(current_root)),
+                    "Custom hub folder path...".to_string(),
+                    "← Back (re-pick folders)".to_string(),
+                ];
+
+                let hub_pick = Select::with_theme(&theme)
+                    .with_prompt("Workspace hub (.atlas.json + atlas/) kahan save karein? (Esc = back)")
+                    .default(0)
+                    .items(&hub_choices)
+                    .interact_opt()?;
+
+                let hub_root = match hub_pick {
+                    None | Some(3) => {
+                        step = InitStep::WorkspacePickRepos;
+                        continue;
+                    }
+                    Some(0) => default_hub,
+                    Some(1) => current_root.to_path_buf(),
+                    Some(2) => {
+                        let custom: String = Input::with_theme(&theme)
+                            .with_prompt("Hub folder path ('..' = back)")
+                            .default(collapse_home(&default_hub))
+                            .interact_text()?;
+                        if custom.trim() == ".." {
+                            continue;
+                        }
+                        expand_tilde(custom.trim())
+                    }
+                    _ => continue,
+                };
+
+                fs::create_dir_all(&hub_root)?;
+                let out_dir = if out_rel.is_absolute() {
+                    out_rel.to_path_buf()
+                } else {
+                    hub_root.join(out_rel)
+                };
+                fs::create_dir_all(&out_dir)?;
+
+                let mut repos_map = BTreeMap::new();
+                let mut readonly_names = Vec::new();
+                for (alias, rc) in ws_selected {
+                    if rc.role == RepoRole::Readonly {
+                        readonly_names.push(alias.clone());
+                    }
+                    repos_map.insert(alias, rc);
+                }
+
+                let mut rules = vec![
+                    "Use alias:path syntax for all --focus and FILE: patch targets".to_string(),
+                    "Use --skeleton before requesting files > 200 lines; keep slices <= 3,500 tokens".to_string(),
+                ];
+                if !readonly_names.is_empty() {
+                    rules.push(format!(
+                        "NEVER emit patches for readonly repos: {}",
+                        readonly_names.join(", ")
+                    ));
+                }
+
+                let cfg = AtlasConfig {
+                    mode: Some("workspace".to_string()),
+                    project: Some(ws_name.clone()),
+                    verify_cmd: None,
+                    repos: repos_map,
+                    rules,
+                    ignore: vec!["legacy".to_string(), "tmp".to_string()],
+                };
+
+                cfg.save(&hub_root)?;
+                fs::write(out_dir.join("AI_GUIDE.md"), ai_guide_content)?;
+                ensure_gitignore(&hub_root);
+
+                ui::print_success(&format!(
+                    "Workspace '{}' ready at {}",
+                    ws_name,
+                    collapse_home(&hub_root)
+                ));
+                if hub_root != current_root {
+                    ui::print_info(&format!(
+                        "Next time run commands inside: cd {}",
+                        collapse_home(&hub_root)
+                    ));
+                }
+                return Ok(Some(hub_root));
+            }
         }
-    };
-
-    fs::create_dir_all(&hub_root)?;
-    let out_dir = if out_rel.is_absolute() {
-        out_rel.to_path_buf()
-    } else {
-        hub_root.join(out_rel)
-    };
-    fs::create_dir_all(&out_dir)?;
-
-    let mut repos_map = BTreeMap::new();
-    let mut readonly_names = Vec::new();
-    for (alias, rc) in selected {
-        if rc.role == RepoRole::Readonly {
-            readonly_names.push(alias.clone());
-        }
-        repos_map.insert(alias, rc);
     }
-
-    let mut rules = vec![
-        "Use alias:path syntax for all --focus and FILE: patch targets".to_string(),
-        "Use --skeleton before requesting files > 200 lines; keep slices <= 3,500 tokens".to_string(),
-    ];
-    if !readonly_names.is_empty() {
-        rules.push(format!(
-            "NEVER emit patches for readonly repos: {}",
-            readonly_names.join(", ")
-        ));
-    }
-
-    let cfg = AtlasConfig {
-        mode: Some("workspace".to_string()),
-        project: Some(ws_name.trim().to_string()),
-        verify_cmd: None,
-        repos: repos_map,
-        rules,
-        ignore: vec!["legacy".to_string(), "tmp".to_string()],
-    };
-
-    cfg.save(&hub_root)?;
-    fs::write(out_dir.join("AI_GUIDE.md"), ai_guide_content)?;
-    ensure_gitignore(&hub_root);
-
-    ui::print_success(&format!(
-        "Workspace '{}' ready at {}",
-        ws_name.trim(),
-        collapse_home(&hub_root)
-    ));
-    if hub_root != current_root {
-        ui::print_info(&format!(
-            "Next time run commands inside: cd {}",
-            collapse_home(&hub_root)
-        ));
-    }
-    Ok(Some(hub_root))
 }
 
 pub fn run_add_repo_wizard(hub_root: &Path) -> Result<bool, Box<dyn std::error::Error>> {
     ui::print_banner(env!("CARGO_PKG_VERSION"), "Add Folders to Workspace");
+    ui::print_info("Tip: Press Esc on menus or type '..' on inputs anytime to go back.");
     let theme = ColorfulTheme::default();
     let mut cfg = AtlasConfig::load(hub_root);
-    let selected = select_repos_interactive(&theme, hub_root)?;
+    let Some(selected) = select_repos_interactive(&theme, hub_root)? else {
+        ui::print_info("Cancelled.");
+        return Ok(false);
+    };
     if selected.is_empty() {
         return Ok(false);
     }
