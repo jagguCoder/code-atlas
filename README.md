@@ -1,108 +1,104 @@
-# Code Atlas
+# ◈ Code Atlas v3.0.0
 
-Deterministic AST-based codebase mapper, dependency graph generator, **multi-file surgical line-range slicer**, **AI Patch & Auto-Verify Bridge**, and **Live Token Savings Calculator** built in Rust (`tree-sitter` + `petgraph`), paired with a lightweight VS Code extension.
-
-Think of it as **Google Maps + X-Ray + Surgical Patcher + Token Meter for your codebase**—giving AI assistants full architectural clarity while cutting token usage by 80–95%.
-
-> **For AI Assistants:** Upload [`AI_GUIDE.md`](./AI_GUIDE.md) (also auto-created inside `atlas/AI_GUIDE.md` in every project) so the AI drives all `code-atlas` commands automatically.
+**Deterministic Polyglot AST Slicer, Multi-Repo Workspace Engine, Deep Loophole Auditor & Token Meter** — built in Rust for AI-assisted coding without context bloat or rate-limit burn.
 
 ---
 
-## What's New in v1.4.0
+## Why Code Atlas?
 
-- **Live Token Receipt & Savings Tracker (`atlas/TOKEN_STATS.json` + `--stats`):** Every run calculates estimated tokens for the full codebase vs. generated artifacts (`CODEBASE_ATLAS.md`, `FOCUS_SLICE.md`, `HANDOFF.md`, and `PATCH.md` output savings) and logs cumulative session savings.
-- **Multi-File + Inline Line-Range `--focus`:** Slice multiple files with exact line ranges in one command (e.g. `code-atlas --focus src/a.ts:10-60,src/b.ts:1-50 --handoff`).
-- **Git Diff Auto-Focus (`--diff-focus`):** Automatically slices only currently modified git files.
-- **Token Tags in `atlas/PROJECT_TREE.txt`:** Every file shows `(lines, ~tokens)` so AI knows immediately when to slice ranges.
-- **Token Budget Guardrail (`--budget <N>`):** Warns whenever `FOCUS_SLICE.md` or `HANDOFF.md` exceeds your target token budget (default `4000`).
-- **Leaner `CODEBASE_ATLAS.md`:** Tighter formatting cuts atlas overhead by ~35–40%.
+- **Cut AI Token Burn Dramatically:** Instead of pasting full repos or 500-line files, send compact AST skeletons (`--skeleton`), exact symbol slices (`#SymbolName`), or line ranges (`:40-105`) with automatic upstream contracts and blast radius.
+- **Multi-Folder Product Workspaces:** Manage an entire product suite (e.g., `live` readonly npm package + `engine` dev copy + `docs` Astro site) from one visible `atlas/` hub using `alias:path` syntax.
+- **Readonly Live Guard:** Mark production/reference folders `readonly` in `.atlas.json` — AI can read them, but the Rust patcher blocks any write attempt before touching disk.
+- **Deep Loophole & Runtime Auditor (`--audit`):** Catch what AI misses across the whole codebase — hardcoded secrets, XSS/SQLi sinks, uncleaned listeners/intervals/RAF/objectURL leaks, broken relative imports, circular dependencies, untested core hubs, cross-repo drift, plus real `--runtime` compiler/test/CVE gates and headless Playwright `--url` probing.
+- **Safe Atomic Patching + Checkpoints (`--apply` / `--undo`):** Apply multi-file `SEARCH/REPLACE` blocks across repos with `--dry-run`, smart mismatch line hints, automatic pre-patch checkpoints, and 1-command rollback (`--undo`).
+- **Live Colored Terminal UI & `--watch`:** Real-time color-coded file change stream (`CREATED`, `UPDATED`, `PATCHED`, `DELETED`) with per-repo badges and `★ OUTPUT READY FOR AI` destination callouts.
 
 ---
 
-## Quick Install (Pick One)
+## Supported Languages (Universal Polyglot)
 
-### 1. macOS (No Rust Required)
+- **Tree-Sitter AST:** JavaScript, TypeScript, TSX/JSX, Python, plus frontmatter & `<script>` blocks inside **Astro, Vue, Svelte, HTML**.
+- **Native Polyglot Symbols & Imports:** Rust, Go, PHP/WordPress, C/C++, Java, Kotlin, C#, Swift, Dart, Ruby, Elixir, Lua, Zig, Scala, Bash/PowerShell, SQL, GLSL/WGSL, Solidity, Prisma, GraphQL, Protobuf, CSS/SCSS/Less, Markdown/MDX, JSON/YAML/TOML.
+- **Universal Fallback:** Any other UTF-8 source/config file (auto-skips binaries, lockfiles, `.map`, `.min.*`, and build caches).
 
-**For Intel Mac:**
+---
+
+## Install
+
 ```bash
-mkdir -p ~/.local/bin
-curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-macos-intel -o ~/.local/bin/code-atlas
-chmod +x ~/.local/bin/code-atlas
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
-```
-
-**For Apple Silicon (M1 / M2 / M3 / M4):**
-```bash
-mkdir -p ~/.local/bin
-curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-macos-arm64 -o ~/.local/bin/code-atlas
-chmod +x ~/.local/bin/code-atlas
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
-```
-
-### 2. Windows (PowerShell — No Rust Required)
-```powershell
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.cargo\bin" | Out-Null
-Invoke-WebRequest -Uri "https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-windows-x64.exe" -OutFile "$env:USERPROFILE\.cargo\bin\code-atlas.exe"
-[Environment]::SetEnvironmentVariable("Path", $env:Path + ";$env:USERPROFILE\.cargo\bin", "User")
-```
-
-### 3. Linux (No Rust Required)
-```bash
-mkdir -p ~/.local/bin
-curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-linux-x64 -o ~/.local/bin/code-atlas
-chmod +x ~/.local/bin/code-atlas
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
-```
-
-### 4. Install via Cargo
-```bash
-cargo install --git https://github.com/jagguCoder/code-atlas.git
+git clone https://github.com/jagguCoder/code-atlas.git
+cd code-atlas
+cargo install --path . --force
+code-atlas --version
 ```
 
 ---
 
-## Install VS Code Extension (Optional)
+## Quick Start
 
-**macOS / Linux:**
+### 1. Interactive Setup (Single Repo OR Multi-Folder Workspace)
+Run from anywhere in your terminal:
 ```bash
-curl -L https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.4.0.vsix -o code-atlas.vsix
-code --install-extension code-atlas.vsix
-rm code-atlas.vsix
+code-atlas --init
+```
+- Choose **Single-Folder Project** or **Multi-Folder Product Workspace** (scans your system for projects, lets you multi-select with `Space`, assign aliases, set `editable`/`readonly` roles, and configure `verify_cmd`).
+- Press `Esc` on menus or type `..` on inputs anytime to go back.
+- Add more folders later with `code-atlas --add-repo`.
+
+### 2. Token-Efficient Slicing
+```bash
+# 1) Pull compact AST skeleton first for large files
+code-atlas --focus docs:src/components/LiveTweaker.astro --skeleton
+
+# 2) Slice exact symbol or line ranges (multi-file supported)
+code-atlas --focus engine:src/core/Engine.ts#mount,docs:src/components/LiveTweaker.astro:40-105
+
+# 3) Filter workspace scan to active repos only
+code-atlas --scope engine,docs
+
+# 4) Fresh-chat handoff bundle
+code-atlas --focus engine:src/index.ts --handoff
 ```
 
-**Windows (PowerShell):**
-```powershell
-Invoke-WebRequest -Uri "https://github.com/jagguCoder/code-atlas/releases/latest/download/code-atlas-vscode-1.4.0.vsix" -OutFile "code-atlas.vsix"
-code --install-extension code-atlas.vsix
-Remove-Item code-atlas.vsix
+### 3. Deep Loophole & Runtime Audit
+```bash
+# Static security, leak, import, hub coverage & cross-repo drift audit -> atlas/AUDIT_REPORT.md
+code-atlas --audit
+
+# Add real compiler (tsc / cargo), npm test, and npm audit gates
+code-atlas --audit --runtime
+
+# Add live browser console, network & layout probe (requires Playwright)
+code-atlas --audit --url http://localhost:4321
+```
+
+### 4. Atomic Patching, Checkpoints & Live Monitor
+```bash
+code-atlas --apply atlas/PATCH.md --dry-run   # Validate without writing
+code-atlas --apply atlas/PATCH.md             # Auto-checkpoint + patch + targeted verify
+code-atlas --undo                             # Roll back last applied patch across all repos
+code-atlas --watch                            # Live color-coded file & atlas/ output monitor
+code-atlas --stats                            # Cumulative token usage & savings report
 ```
 
 ---
 
-## All CLI Flags
+## Generated `atlas/` Layout
 
-| Flag | Description | Default |
-| :--- | :--- | :--- |
-| `-p, --path <DIR>` | Project root directory to scan | `.` |
-| `-o, --out <DIR>` | Output folder for generated files | `atlas` |
-| `-f, --focus <SPECS>` | Comma-separated files with optional ranges (`a.ts:10-60,b.ts:1-40`) | None |
-| `--lines <START:END>` | Fallback line range for single-file `--focus` | Full file |
-| `--diff-focus` | Auto-focus all git-modified files | `false` |
-| `--handoff` | Generate `atlas/HANDOFF.md` for a fresh AI chat | `false` |
-| `--apply <FILE>` | Atomically apply `SEARCH/REPLACE` blocks & show output tokens saved | None |
-| `--verify <CMD>` | Run build/test command & log failures to `atlas/LAST_ERROR.txt` | `verify_cmd` in `.atlas.json` |
-| `--budget <N>` | Warn if slice/handoff exceeds estimated token budget | `4000` |
-| `--stats` | Display cumulative token usage & savings from `atlas/TOKEN_STATS.json` | `false` |
-| `--reset-stats` | Clear `atlas/TOKEN_STATS.json` | `false` |
-| `--init` | Generate `.atlas.json` + `atlas/AI_GUIDE.md` | `false` |
-| `--init-audit` | Generate `atlas/visual-audit.mjs` Playwright visual auditor | `false` |
-| `--max-symbols <N>` | Max AST symbols listed per file | `12` |
-
-## VS Code Commands (`Cmd+Shift+P` / `Ctrl+Shift+P`)
-
-- `Code Atlas: Generate Full Atlas & Tree`
-- `Code Atlas: Slice Active File (Blast Radius)`
-- `Code Atlas: Fresh Chat Handoff (Active File)`
-- `Code Atlas: Fresh Chat Handoff (Selected Lines - Low Token)`
-- `Code Atlas: Apply AI Patch (atlas/PATCH.md)`
-- `Code Atlas: Show Token Savings Stats`
+```text
+<project-or-workspace-hub>/
+├── .atlas.json              # Single or Workspace config (repos, roles, verify_cmd, rules)
+└── atlas/                   # Visible folder (auto-added to .gitignore)
+    ├── AI_GUIDE.md          # Master AI Driver Rulebook (upload once per chat)
+    ├── WORKSPACE_MAP.md     # Multi-repo overview: aliases, roles, stacks, token totals
+    ├── PROJECT_TREE.txt     # Compact ASCII tree with line & token counts
+    ├── CODEBASE_ATLAS.md    # Module map & AST contracts
+    ├── FOCUS_SLICE.md       # Skeleton, #Symbol, or range slice + contracts + blast radius
+    ├── AUDIT_REPORT.md      # Deep loophole & runtime audit findings
+    ├── HANDOFF.md           # Fresh-chat bundle
+    ├── PATCH.md             # Staged SEARCH/REPLACE blocks
+    ├── LAST_ERROR.txt       # Smart mismatch hints or compact build/test failure logs
+    ├── CACHE.json           # Incremental scan cache
+    ├── TOKEN_STATS.json     # Cumulative token telemetry
+    └── checkpoints/         # Auto-saved pre-patch snapshots for --undo
+```
