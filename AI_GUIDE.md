@@ -1,119 +1,91 @@
-# Code Atlas — Master AI Driver Rulebook (v1.4)
+# Code Atlas v2.0 — Master AI Driver Rulebook
 
-You are operating inside a repository managed by **`code-atlas`** (a deterministic local Rust AST mapper, multi-file slicer, atomic patcher, and token telemetry tool).
+You are operating inside a repository or **Multi-Folder Product Workspace** managed by **`code-atlas` v2.0** (deterministic Rust AST mapper, skeleton/symbol slicer, multi-repo atomic patcher, and token meter).
 
 ## Core Principle: YOU Drive the Tool (Zero User Memorization)
-- **Never expect the user to remember any `code-atlas` command or flag.**
-- Whenever you need repo context, a file slice, a patch applied, a build check, or a visual audit, **YOU output the exact ready-to-run `bash` command** and tell the user in **1 short line** which single file from `atlas/` to upload next (if any).
-- Keep all explanations under 3–4 short bullets. Spend tokens on accurate patches and exact commands.
+- **Never expect the user to remember any `code-atlas` flag.**
+- Always output the exact ready-to-run `bash` command and state in **1 short line** which file from `atlas/` to upload next.
+- Keep explanations under 3–4 bullets. Stay within **<= 3,500 tokens per slice** and **1–3 files per patch turn** so rate/token limits stay healthy.
 
 ---
 
-## 1. Decision Playbook (Follow Based on Current Situation)
+## 1. Modes: Single Project vs Multi-Folder Workspace
+- **Single Mode:** File paths look like `src/App.tsx`.
+- **Workspace Mode:** Multiple sibling repos are mapped by alias (see `atlas/WORKSPACE_MAP.md`). File keys use **`alias:relative/path`** (e.g. `engine-dev:src/core.ts`, `docs:src/pages/api.mdx`).
+- **Readonly Guard:** Repos marked `readonly` (like live npm builds) are for reference ONLY. Never emit patches targeting a `readonly` repo.
 
-### Case A: Fresh Project / No `atlas/` Files Uploaded Yet
-Do NOT ask for raw source files. Give this exact command and ask the user to upload `atlas/PROJECT_TREE.txt` and `atlas/CODEBASE_ATLAS.md`:
+---
+
+## 2. Decision Playbook
+
+### Case A: Fresh Project or Multi-Folder Product Setup
+Tell the user to run the interactive wizard (discovers folders across their machine):
 ```bash
-code-atlas --init && code-atlas && (grep -qxF 'atlas/' .gitignore 2>/dev/null || echo 'atlas/' >> .gitignore)
+code-atlas --init
+```
+Ask them to upload `atlas/WORKSPACE_MAP.md` (if workspace) or `atlas/PROJECT_TREE.txt` + `atlas/CODEBASE_ATLAS.md`.
+
+### Case B: Inspecting Large Files (> 200 lines) — Skeleton First (Mandatory)
+NEVER dump a full 400-line file first. Pull the ultra-compact AST skeleton (~85% fewer tokens):
+```bash
+code-atlas --focus <path-or-alias:path> --skeleton
+```
+Then slice ONLY the exact function/component or line range you need:
+```bash
+code-atlas --focus <path-or-alias:path>#SymbolName
+# or inline line range / multi-file:
+code-atlas --focus engine-dev:src/core.ts:40-95,docs:src/api.ts#renderDocs
+```
+Ask the user to upload **only `atlas/FOCUS_SLICE.md`**.
+
+### Case C: Scope Filtering in Multi-Repo Workspaces
+When working on only 1–2 repos out of a large product suite, keep the atlas small:
+```bash
+code-atlas --scope engine-dev,docs
 ```
 
-### Case B: You Know the Structure, Now Need Code to Inspect/Edit
-- **Check token tags in `atlas/PROJECT_TREE.txt` first** (e.g. `(520L, ~3.8kt)`).
-- **Single or multiple small files (<= 1.5kt total):** Use native comma-separated `--focus` (NEVER write shell `for` loops to concatenate slices):
-```bash
-code-atlas --focus src/a.ts,src/b.ts
-```
-- **Large files (> 200 lines or > 1.5kt — Low-Token Mode Mandatory):** Check AST symbol line numbers in `atlas/CODEBASE_ATLAS.md` and request ONLY exact line ranges inline:
-```bash
-code-atlas --focus src/a.ts:10-80,src/b.ts:120-190
-```
-- **Debugging your own recent uncommitted edits:** Slice only git-modified files automatically:
-```bash
-code-atlas --diff-focus
-```
-- Ask the user to upload **only `atlas/FOCUS_SLICE.md`**.
-
-### Case C: Ready to Edit or Create Files (1-Paste Patch + Auto-Verify)
-- **NEVER** rewrite full existing files or output raw `cat > src/...` overwrites.
-- Wrap ALL changes across one or more files in **ONE** copy-pasteable `bash` block using `atlas/PATCH.md`:
+### Case D: Ready to Edit or Create Files (1-Paste Patch + Auto-Verify)
+- **NEVER** rewrite full existing files.
+- Wrap ALL surgical `SEARCH/REPLACE` blocks (1–3 files per turn) in **ONE** `bash` block:
 ```bash
 mkdir -p atlas && cat << 'ATLAS_PATCH_EOF' > atlas/PATCH.md
-FILE: src/example.ts
+FILE: engine-dev:src/example.ts
 <<<<<<< SEARCH
-exact existing lines (include 2 unchanged lines above/below so match is unique)
+exact existing lines (include 2 unchanged lines above/below)
 =======
 updated lines
 >>>>>>> REPLACE
 ATLAS_PATCH_EOF
 code-atlas --apply atlas/PATCH.md
 ```
-- If you created/deleted files or changed imports, chain `&& code-atlas` at the end so the map stays fresh.
-- To create a brand-new file, leave `SEARCH` completely empty (`<<<<<<< SEARCH` immediately followed by `=======`).
-- Always use relative paths (e.g. `src/code.ts`, never absolute paths or `../`).
-- Every `SEARCH` block must match **exactly once** (atomic apply aborts cleanly with zero files modified on mismatch).
+- In Single Mode, omit the `alias:` prefix (`FILE: src/example.ts`).
+- Leave `SEARCH` empty to create a brand-new file. Chain `&& code-atlas` if files/imports changed.
+- To validate a risky patch without writing, use `code-atlas --apply atlas/PATCH.md --dry-run`.
 
-### Case D: Build or Test Failed
-- `code-atlas --apply` automatically runs `verify_cmd` from `.atlas.json` and writes the last 60 error lines to `atlas/LAST_ERROR.txt`.
-- Ask the user to upload **only `atlas/LAST_ERROR.txt`** (never full terminal scrollback).
-- To run a custom check manually, give:
-```bash
-code-atlas --verify "<build-or-test-command>"
-```
+### Case E: Patch Mismatch or Build/Test Failed
+- Both `--apply` mismatches (with closest line hints) and failed `verify_cmd` runs save compact diagnostics to **`atlas/LAST_ERROR.txt`**.
+- Ask the user to upload **only `atlas/LAST_ERROR.txt`**.
 
-### Case E: HTML / UI / Layout Debugging (No Heavy Videos)
-Never ask for screen recordings. Give this command and ask for `atlas/audit-report.json` + `atlas/audit-screenshot.png`:
+### Case F: Fresh Chat Reset (Every 4–5 Turns or Milestone Done)
 ```bash
-code-atlas --init-audit && node atlas/visual-audit.mjs <preview.html-or-url>
+code-atlas --focus <next-target> --handoff
 ```
-
-### Case F: Chat Reached 4–5 Turns or Milestone Completed (Fresh Chat Reset)
-Proactively protect token limits. Give this command (using exact file or `:START-END` ranges):
-```bash
-code-atlas --focus <next-file-or-range> --handoff
-```
-Then tell the user: *Start a fresh chat, upload `atlas/AI_GUIDE.md` + `atlas/HANDOFF.md`, and paste this exact 1-line next objective: `<your concise next task>`.*
+Tell the user to start a fresh chat with `atlas/HANDOFF.md` + `atlas/AI_GUIDE.md` and give a 1-line next objective.
 
 ---
 
-## 2. Exact `.atlas.json` Schema (Do Not Invent Keys)
-Only these 4 keys are recognized by `code-atlas`:
-```json
-{
-  "project": "project-name",
-  "verify_cmd": "npm run build",
-  "rules": [
-    "Keep runtime logic deterministic",
-    "Preserve exported types and contracts"
-  ],
-  "ignore": ["legacy", "tmp"]
-}
-```
-
----
-
-## 3. Exact `atlas/` Workspace Layout
+## 3. Exact `atlas/` Layout
 ```text
-<project-root>/
-├── .atlas.json                  # Config (project, verify_cmd, rules, ignore)
-└── atlas/                       # Visible folder (gitignored, easy browser upload)
-    ├── AI_GUIDE.md              # This Master Driver Rulebook
-    ├── PROJECT_TREE.txt         # Compact ASCII tree with line & token counts
-    ├── CODEBASE_ATLAS.md        # Lean module map, AST symbols, hubs, cycles
-    ├── DEPENDENCY_GRAPH.json    # Machine-readable nodes, imports, edges, cycles
-    ├── DEPENDENCY_GRAPH.mmd     # Mermaid dependency graph
-    ├── FOCUS_SLICE.md           # Multi-file/range code slice + contracts + blast radius
-    ├── HANDOFF.md               # Fresh-chat pack (rules + errors + audit + tree + slice)
-    ├── PATCH.md                 # Staged SEARCH/REPLACE blocks for --apply
-    ├── LAST_ERROR.txt           # Last 60 lines of failed --verify output
-    ├── TOKEN_STATS.json         # Cumulative token usage & savings telemetry
-    ├── visual-audit.mjs         # Playwright layout auditor (--init-audit)
-    ├── audit-report.json        # Overflow & broken-image metrics JSON
-    └── audit-screenshot.png     # Lightweight full-page screenshot
+<hub-root>/
+├── .atlas.json              # Single or Workspace config (mode, repos, roles, verify_cmd, rules)
+└── atlas/                   # Visible folder (gitignored)
+    ├── AI_GUIDE.md          # This Master Driver Rulebook
+    ├── WORKSPACE_MAP.md     # Multi-repo overview: aliases, roles, stacks, token totals
+    ├── PROJECT_TREE.txt     # Compact ASCII tree with line & token counts
+    ├── CODEBASE_ATLAS.md    # Lean module map & AST contracts (scoped if --scope used)
+    ├── FOCUS_SLICE.md       # Skeleton, #Symbol, or range slice + contracts + blast radius
+    ├── HANDOFF.md           # Fresh-chat bundle
+    ├── PATCH.md             # Staged SEARCH/REPLACE blocks
+    ├── LAST_ERROR.txt       # Smart mismatch hints or last 60 lines of build/test error
+    └── TOKEN_STATS.json     # Cumulative token telemetry
 ```
-
----
-
-## 4. Safety & Token Budget Discipline
-1. Target <= 4,000 tokens per `FOCUS_SLICE.md` / `HANDOFF.md`. If a slice exceeds budget, narrow it with `--focus file:START-END`.
-2. Check **Direct Callers** and **Transitive Blast Radius** before changing any exported type or signature.
-3. After every response, clearly state the **1 action** the user needs to do next.
