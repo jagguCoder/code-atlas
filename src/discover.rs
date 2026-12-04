@@ -58,8 +58,29 @@ pub fn detect_project_stack(dir: &Path) -> Option<(String, Option<String>)> {
     if dir.join("go.mod").exists() {
         return Some(("Go".to_string(), Some("go build ./...".to_string())));
     }
+    if dir.join("svelte.config.js").exists() || dir.join("svelte.config.ts").exists() {
+        return Some(("Svelte".to_string(), Some("npm run build".to_string())));
+    }
+    if dir.join("nuxt.config.ts").exists() || dir.join("vue.config.js").exists() {
+        return Some(("Vue/Nuxt".to_string(), Some("npm run build".to_string())));
+    }
     if dir.join("composer.json").exists() {
         return Some(("PHP/WP".to_string(), None));
+    }
+    if dir.join("pubspec.yaml").exists() {
+        return Some(("Flutter/Dart".to_string(), Some("flutter analyze".to_string())));
+    }
+    if dir.join("pom.xml").exists() || dir.join("build.gradle").exists() || dir.join("build.gradle.kts").exists() {
+        return Some(("Java/Kotlin".to_string(), None));
+    }
+    if dir.join("CMakeLists.txt").exists() || dir.join("Makefile").exists() {
+        return Some(("C/C++".to_string(), None));
+    }
+    if dir.join("Gemfile").exists() {
+        return Some(("Ruby".to_string(), None));
+    }
+    if dir.join("Package.swift").exists() {
+        return Some(("Swift".to_string(), Some("swift build".to_string())));
     }
     if dir.join(".git").exists() {
         return Some(("Git Repo".to_string(), None));

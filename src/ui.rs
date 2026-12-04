@@ -2,9 +2,101 @@ use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Created,
+    Updated,
+    Patched,
+    Deleted,
+    Same,
+}
+
+fn truncate_tag(s: &str, max_len: usize) -> String {
+    let mut out: String = s.chars().take(max_len).collect();
+    if out.is_empty() {
+        out = "root".to_string();
+    }
+    out
+}
+
+pub fn repo_badge(scope: &str) -> String {
+    let tag = format!("[{:^8}]", truncate_tag(scope, 8));
+    if scope == "atlas" {
+        return format!("{}", style(tag).cyan().bold());
+    }
+    let hash: usize = scope.bytes().map(|b| b as usize).sum();
+    match hash % 4 {
+        0 => format!("{}", style(tag).magenta().bold()),
+        1 => format!("{}", style(tag).blue().bold()),
+        2 => format!("{}", style(tag).green().bold()),
+        _ => format!("{}", style(tag).yellow().bold()),
+    }
+}
+
+pub fn log_file_change(kind: ChangeKind, scope: &str, path: &str, detail: &str) {
+    let badge = repo_badge(scope);
+    let action = match kind {
+        ChangeKind::Created => format!("{}", style("CREATED").green().bold()),
+        ChangeKind::Updated => format!("{}", style("UPDATED").yellow().bold()),
+        ChangeKind::Patched => format!("{}", style("PATCHED").magenta().bold()),
+        ChangeKind::Deleted => format!("{}", style("DELETED").red().bold()),
+        ChangeKind::Same => format!("{}", style("SAME   ").dim()),
+    };
+    let path_styled = if scope == "atlas" {
+        format!("{}", style(path).cyan().bold())
+    } else {
+        format!("{}", style(path).white().bold())
+    };
+    if detail.is_empty() {
+        println!("  {} {}  {}", badge, action, path_styled);
+    } else {
+        println!(
+            "  {} {}  {}  {}",
+            badge,
+            action,
+            path_styled,
+            style(detail).dim()
+        );
+    }
+}
+
+pub fn log_live_event(ts: &str, kind: ChangeKind, scope: &str, path: &str, detail: &str) {
+    let badge = repo_badge(scope);
+    let action = match kind {
+        ChangeKind::Created => format!("{}", style("CREATED").green().bold()),
+        ChangeKind::Updated => format!("{}", style("UPDATED").yellow().bold()),
+        ChangeKind::Patched => format!("{}", style("PATCHED").magenta().bold()),
+        ChangeKind::Deleted => format!("{}", style("DELETED").red().bold()),
+        ChangeKind::Same => format!("{}", style("SAME   ").dim()),
+    };
+    let path_styled = if scope == "atlas" {
+        format!("{}", style(path).cyan().bold())
+    } else {
+        format!("{}", style(path).white().bold())
+    };
+    println!(
+        "  {} {} {}  {}  {}",
+        style(ts).dim(),
+        badge,
+        action,
+        path_styled,
+        style(detail).dim()
+    );
+}
+
+pub fn print_output_banner(label: &str, dest_path: &str, detail: &str) {
+    println!(
+        "\n{} {}  {}  {}",
+        style("★").cyan().bold(),
+        style(label).cyan().bold(),
+        style(dest_path).green().bold().underlined(),
+        style(detail).dim()
+    );
+}
+
 pub fn print_banner(version: &str, mode_label: &str) {
     let title = format!("◈ CODE ATLAS  v{}   {}", version, mode_label);
-    let sub = "AST Slicer · Multi-Repo Workspace · Token Meter";
+    let sub = "Polyglot AST Slicer · Multi-Repo Workspace · Live Tracker";
     let w = title.chars().count().max(sub.chars().count()) + 4;
     let bar = "─".repeat(w);
     let pad_t = " ".repeat(w.saturating_sub(title.chars().count() + 2));
@@ -12,14 +104,14 @@ pub fn print_banner(version: &str, mode_label: &str) {
 
     println!("{}", style(format!("╭{}╮", bar)).cyan());
     println!(
-        "{}  {}{}  {}",
+        "{}  {}{}{}",
         style("│").cyan(),
         style(title).white().bold(),
         pad_t,
         style("│").cyan()
     );
     println!(
-        "{}  {}{}  {}",
+        "{}  {}{}{}",
         style("│").cyan(),
         style(sub).dim(),
         pad_s,
@@ -75,7 +167,7 @@ pub fn print_box(title: &str, lines: &[String]) {
     );
     for l in lines {
         let pad = " ".repeat(w.saturating_sub(l.chars().count() + 2));
-        println!("{}  {}{} {}", style("│").cyan(), l, pad, style("│").cyan());
+        println!("{}  {}{}{}", style("│").cyan(), l, pad, style("│").cyan());
     }
     println!("{}", style(format!("╰{}╯", "─".repeat(w))).cyan());
 }

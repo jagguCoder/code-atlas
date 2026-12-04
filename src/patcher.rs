@@ -1,6 +1,6 @@
-use crate::config::{resolve_repo_path, AtlasConfig, RepoRole};
+use crate::config::{collapse_home, resolve_repo_path, AtlasConfig, RepoRole};
 use crate::telemetry::estimate_tokens;
-use crate::ui;
+use crate::ui::{self, ChangeKind};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -17,6 +17,13 @@ pub struct PatchResult {
     pub patch_tokens: usize,
     pub full_rewrite_tokens: usize,
     pub touched_repos: Vec<String>,
+}
+
+struct FilePatchMeta {
+    existed: bool,
+    old_lines: usize,
+    blocks: usize,
+    scope: String,
 }
 
 pub fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
@@ -45,7 +52,7 @@ pub fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
         if trimmed == "<<<<<<< SEARCH" {
             let file = current_file.clone().ok_or_else(|| {
                 format!(
-                    "Line {}: Found '<<<<<<< SEARCH' without a preceding 'FILE: <path>' header.",
+                    "Line {}: Found SEARCH marker without a preceding 'FILE: <path>' header.",
                     i + 1
                 )
             })?;
@@ -81,9 +88,7 @@ pub fn parse_patch_blocks(raw: &str) -> Result<Vec<PatchBlock>, String> {
     }
 
     if blocks.is_empty() {
-        return Err(
-            "No valid FILE + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks found.".to_string(),
-        );
+        return Err("No valid FILE + SEARCH / REPLACE blocks found.".to_string());
     }
     Ok(blocks)
 }
@@ -201,15 +206,34 @@ pub fn apply_patch_file(
 
     let blocks = parse_patch_blocks(&raw)?;
     let mut staged: HashMap<String, (PathBuf, String)> = HashMap::new();
+    let mut meta_map: HashMap<String, FilePatchMeta> = HashMap::new();
     let mut touched_repos: BTreeSet<String> = BTreeSet::new();
 
     for (idx, block) in blocks.iter().enumerate() {
         let (target, repo_alias) = resolve_patch_target(hub_root, cfg, &block.file)?;
+        let scope = repo_alias.clone().unwrap_or_else(|| "project".to_string());
         if let Some(a) = repo_alias {
             touched_repos.insert(a);
         }
 
         if block.search.is_empty() {
+            let existed = target.exists();
+            let old_lines = if existed {
+                fs::read_to_string(&target)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            meta_map
+                .entry(block.file.clone())
+                .and_modify(|m| m.blocks += 1)
+                .or_insert(FilePatchMeta {
+                    existed,
+                    old_lines,
+                    blocks: 1,
+                    scope,
+                });
             staged.insert(block.file.clone(), (target, block.replace.clone()));
             continue;
         }
@@ -228,6 +252,16 @@ pub fn apply_patch_file(
                 })?
                 .replace("\r\n", "\n")
         };
+
+        meta_map
+            .entry(block.file.clone())
+            .and_modify(|m| m.blocks += 1)
+            .or_insert(FilePatchMeta {
+                existed: true,
+                old_lines: current.lines().count(),
+                blocks: 1,
+                scope,
+            });
 
         let count = current.matches(&block.search).count();
         if count == 0 {
@@ -256,17 +290,48 @@ pub fn apply_patch_file(
     touched.sort();
     let mut full_rewrite_tokens: usize = 0;
 
+    ui::print_section(if dry_run {
+        "Live Patch Dry-Run Stream"
+    } else {
+        "Live File Changes (Patch Applied)"
+    });
+
     for key in &touched {
         let (target, content) = &staged[key];
+        let meta = &meta_map[key];
+        let new_lines = content.lines().count();
+        let diff = new_lines as isize - meta.old_lines as isize;
+        let diff_str = if !meta.existed {
+            format!("+{}L", new_lines)
+        } else if diff > 0 {
+            format!("+{}L", diff)
+        } else if diff < 0 {
+            format!("{}L", diff)
+        } else {
+            "±0L".to_string()
+        };
+        let dest = collapse_home(target);
+        let detail = format!("({}, {} blk -> {})", diff_str, meta.blocks, dest);
+        let kind = if !meta.existed {
+            ChangeKind::Created
+        } else {
+            ChangeKind::Patched
+        };
+
         full_rewrite_tokens += estimate_tokens(content);
         if dry_run {
-            ui::print_info(&format!("[DRY-RUN OK] {}", key));
+            ui::log_file_change(
+                kind,
+                &meta.scope,
+                key,
+                &format!("[DRY-RUN OK] {}", detail),
+            );
         } else {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             fs::write(target, content).map_err(|e| e.to_string())?;
-            ui::print_success(&format!("Patched {}", key));
+            ui::log_file_change(kind, &meta.scope, key, &detail);
         }
     }
 

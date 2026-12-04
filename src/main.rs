@@ -10,7 +10,7 @@ use clap::Parser as ClapParser;
 use config::{collapse_home, resolve_repo_path, AtlasConfig, RepoRole};
 use ignore::WalkBuilder;
 use parser::{
-    extract_quoted, extract_skeleton, extract_symbol_slice, get_parser, resolve_import, walk_ast,
+    analyze_file, extract_skeleton, extract_symbol_slice, resolve_import, should_index_file,
     SymbolSpan,
 };
 use petgraph::algo::tarjan_scc;
@@ -506,39 +506,23 @@ fn scan_directory(
             continue;
         }
         let path = entry.path();
-        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-        let is_style = matches!(ext, "css" | "scss");
-        let parser_opt = get_parser(ext);
-
-        if parser_opt.is_none() && !is_style {
+        if !should_index_file(path) {
             continue;
         }
-
+        let Ok(fs_meta) = fs::metadata(path) else {
+            continue;
+        };
+        if fs_meta.len() > 512 * 1024 {
+            continue;
+        }
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
-
-        let (imports, symbols, lang) = if let Some((mut parser, lang)) = parser_opt {
-            let Some(tree) = parser.parse(&content, None) else {
-                continue;
-            };
-            let mut imports = Vec::new();
-            let mut symbols = Vec::new();
-            walk_ast(tree.root_node(), &content, lang, &mut imports, &mut symbols);
-            imports.sort();
-            imports.dedup();
-            (imports, symbols, lang.to_string())
-        } else {
-            let mut imports = Vec::new();
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("@import") {
-                    imports.extend(extract_quoted(trimmed));
-                }
-            }
-            imports.sort();
-            imports.dedup();
-            (imports, Vec::new(), ext.to_string())
+        if content.as_bytes().iter().take(1024).any(|&b| b == 0) {
+            continue;
+        }
+        let Some((lang, imports, symbols)) = analyze_file(path, &content) else {
+            continue;
         };
 
         let rel = path
@@ -838,6 +822,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "node_modules",
         "target",
         ".next",
+        ".astro",
+        ".svelte-kit",
+        ".nuxt",
+        ".output",
+        ".vercel",
+        "vendor",
+        "Pods",
         "dist",
         "build",
         "coverage",
