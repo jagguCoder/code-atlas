@@ -4,6 +4,7 @@ mod parser;
 mod patcher;
 mod telemetry;
 mod ui;
+mod watch;
 
 use clap::Parser as ClapParser;
 use config::{collapse_home, resolve_repo_path, AtlasConfig, RepoRole};
@@ -20,6 +21,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use ui::ChangeKind;
 use telemetry::{
     estimate_tokens, format_compact_tokens, format_num, print_cumulative_stats, record_token_run,
     saved_pct,
@@ -106,6 +108,10 @@ struct Cli {
     /// Reset cumulative token statistics
     #[arg(long)]
     reset_stats: bool,
+
+    /// Live color-coded monitor for real-time file changes & atlas/ AI output updates
+    #[arg(long)]
+    watch: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -429,6 +435,8 @@ fn run_verify_cmd(
             trimmed
         );
         fs::write(&err_log, &report)?;
+        ui::log_file_change(ChangeKind::Updated, "atlas", "atlas/LAST_ERROR.txt", &format!("(~{} tok -> {})", format_num(estimate_tokens(&report)), collapse_home(&err_log)));
+        ui::print_output_banner("ERROR LOG READY FOR AI", &collapse_home(&err_log), "(upload this file to AI)");
         ui::print_error(&format!(
             "Verify FAILED [{}] (saved ~{} tok log -> atlas/LAST_ERROR.txt)",
             label,
@@ -600,6 +608,67 @@ console.log("Visual audit complete -> atlas/audit-report.json + atlas/audit-scre
     Ok(script_path)
 }
 
+struct ArtifactEvent {
+    kind: ChangeKind,
+    name: String,
+    detail: String,
+}
+
+fn write_tracked_artifact(
+    out_dir: &Path,
+    filename: &str,
+    content: &str,
+    events: &mut Vec<ArtifactEvent>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target = out_dir.join(filename);
+    let new_lines = content.lines().count();
+    let new_tok = estimate_tokens(content);
+
+    let (kind, detail) = if let Ok(existing) = fs::read_to_string(&target) {
+        if existing == content {
+            (ChangeKind::Same, format!("~{} tok", format_num(new_tok)))
+        } else {
+            let old_lines = existing.lines().count();
+            let diff = new_lines as isize - old_lines as isize;
+            let diff_str = if diff > 0 {
+                format!("+{}L", diff)
+            } else if diff < 0 {
+                format!("{}L", diff)
+            } else {
+                "±0L".to_string()
+            };
+            fs::write(&target, content)?;
+            (
+                ChangeKind::Updated,
+                format!(
+                    "({}, ~{} tok -> {})",
+                    diff_str,
+                    format_num(new_tok),
+                    collapse_home(&target)
+                ),
+            )
+        }
+    } else {
+        fs::write(&target, content)?;
+        (
+            ChangeKind::Created,
+            format!(
+                "(+{}L, ~{} tok -> {})",
+                new_lines,
+                format_num(new_tok),
+                collapse_home(&target)
+            ),
+        )
+    };
+
+    events.push(ArtifactEvent {
+        kind,
+        name: format!("atlas/{}", filename),
+        detail,
+    });
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let mut root = fs::canonicalize(&cli.path)?;
@@ -651,6 +720,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         "Single-Repo Engine"
     };
+    if cli.watch {
+        ui::print_banner(env!("CARGO_PKG_VERSION"), "Live Change Monitor");
+        watch::run_watch(&root, &out_dir, &cfg)?;
+        return Ok(());
+    }
     if !cli.init && !cli.add_repo {
         ui::print_banner(env!("CARGO_PKG_VERSION"), mode_label);
     }
@@ -723,9 +797,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Err(err) => {
-                let _ = fs::write(out_dir.join("LAST_ERROR.txt"), &err);
+                let err_p = out_dir.join("LAST_ERROR.txt");
+                let _ = fs::write(&err_p, &err);
                 ui::print_error(&err);
-                ui::print_info("Saved mismatch diagnostics -> atlas/LAST_ERROR.txt");
+                ui::log_file_change(ChangeKind::Updated, "atlas", "atlas/LAST_ERROR.txt", &format!("-> {}", collapse_home(&err_p)));
+                ui::print_output_banner("PATCH MISMATCH LOG", &collapse_home(&err_p), "(upload this file to AI)");
                 std::process::exit(1);
             }
         }
@@ -819,9 +895,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let meta_map: HashMap<String, &FileMeta> =
         files.iter().map(|f| (f.file.clone(), f)).collect();
 
+    let mut artifact_events: Vec<ArtifactEvent> = Vec::new();
     let project_tree = build_project_tree(&project_name, &cfg, &files, total_repo_tokens);
     let tree_tokens = estimate_tokens(&project_tree);
-    fs::write(out_dir.join("PROJECT_TREE.txt"), &project_tree)?;
+    write_tracked_artifact(&out_dir, "PROJECT_TREE.txt", &project_tree, &mut artifact_events)?;
 
     let mut graph = DiGraph::<String, ()>::new();
     let mut idx_map: HashMap<String, NodeIndex> = HashMap::new();
@@ -915,7 +992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         workspace_map_tokens = Some(estimate_tokens(&wm));
-        fs::write(out_dir.join("WORKSPACE_MAP.md"), wm)?;
+        write_tracked_artifact(&out_dir, "WORKSPACE_MAP.md", &wm, &mut artifact_events)?;
     }
 
     let mut mmd = String::from("flowchart TD\n");
@@ -932,7 +1009,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mmd_ids[e.to.as_str()]
         ));
     }
-    fs::write(out_dir.join("DEPENDENCY_GRAPH.mmd"), mmd)?;
+    write_tracked_artifact(&out_dir, "DEPENDENCY_GRAPH.mmd", &mmd, &mut artifact_events)?;
 
     let json_out = GraphJson {
         project: project_name.clone(),
@@ -948,10 +1025,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nodes: files.clone(),
         edges: edges_out,
     };
-    fs::write(
-        out_dir.join("DEPENDENCY_GRAPH.json"),
-        serde_json::to_string_pretty(&json_out)?,
-    )?;
+    let graph_json_str = serde_json::to_string_pretty(&json_out)?;
+    write_tracked_artifact(&out_dir, "DEPENDENCY_GRAPH.json", &graph_json_str, &mut artifact_events)?;
 
     let mut md_body = String::new();
     if !cfg.rules.is_empty() {
@@ -1042,7 +1117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         md_body
     );
     let atlas_tokens = estimate_tokens(&md);
-    fs::write(out_dir.join("CODEBASE_ATLAS.md"), &md)?;
+    write_tracked_artifact(&out_dir, "CODEBASE_ATLAS.md", &md, &mut artifact_events)?;
 
     // Build focus targets
     let mut focus_targets: Vec<FocusSpec> = Vec::new();
@@ -1233,7 +1308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 slice_body
             );
             let tok = estimate_tokens(&slice);
-            fs::write(out_dir.join("FOCUS_SLICE.md"), &slice)?;
+            write_tracked_artifact(&out_dir, "FOCUS_SLICE.md", &slice, &mut artifact_events)?;
             focus_tokens = Some(tok);
             focus_slice_content = Some(slice);
         }
@@ -1297,7 +1372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_body
         );
         let tok = estimate_tokens(&h);
-        fs::write(out_dir.join("HANDOFF.md"), &h)?;
+        write_tracked_artifact(&out_dir, "HANDOFF.md", &h, &mut artifact_events)?;
         handoff_tokens = Some(tok);
     }
 
@@ -1372,7 +1447,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     receipt.push(format!("Output dir:       {}", collapse_home(&out_dir)));
 
+    ui::print_section("Live Atlas Updates");
+    let mut unchanged_cnt = 0usize;
+    for ev in &artifact_events {
+        if ev.kind == ChangeKind::Same {
+            unchanged_cnt += 1;
+        } else {
+            ui::log_file_change(ev.kind, "atlas", &ev.name, &ev.detail);
+        }
+    }
+    if unchanged_cnt > 0 {
+        ui::print_info(&format!("{} atlas file(s) unchanged", unchanged_cnt));
+    }
+    println!();
+
     ui::print_box("TOKEN RECEIPT", &receipt);
+
+    let primary_dest = out_dir.join(primary_artifact.trim_start_matches("atlas/"));
+    ui::print_output_banner(
+        "OUTPUT READY FOR AI",
+        &collapse_home(&primary_dest),
+        &format!("(~{} tok | mode: {})", format_num(primary_tokens), primary_mode),
+    );
 
     if let Some(check_tok) = handoff_tokens.or(focus_tokens) {
         if check_tok > cli.budget {
